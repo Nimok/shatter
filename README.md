@@ -160,9 +160,9 @@ A JSON API for managing pools and inspecting leases, served by Bandit on the `:h
 | `GET` | `/pools` | `200` | List all pools |
 | `DELETE` | `/pools/:id` | `204` | Delete a pool (`404` if it does not exist) |
 | `GET` | `/leases` | `200` | List active leases |
-| `GET` | `/status` | | Cluster membership and pool utilization (not yet implemented, #12) |
+| `GET` | `/status` | `200` | This node's view of the cluster, lease and pool counts, and Mnesia status |
 
-IP addresses are dotted-quad strings everywhere. Errors have a JSON body with an `error` message; unknown routes return `404 {"error": "not found"}`. If Mnesia cannot complete a transaction (for example, no quorum), the API returns `503 {"error": "storage unavailable"}`.
+IP addresses are dotted-quad strings everywhere. Errors have a JSON body with an `error` message; unknown routes return `404 {"error": "not found"}`. If Mnesia cannot complete a transaction (for example, no quorum), the API returns `503 {"error": "storage unavailable"}`. `GET /status` is the exception: it always returns `200`.
 
 ### Create a pool
 
@@ -261,3 +261,27 @@ curl -s localhost:4000/leases
 ```
 
 Only active leases are listed: those in state `offered` or `bound` whose `expires_at` (ISO 8601, UTC) is still in the future. `mac` is colon-separated lowercase hex. `client_id` is lowercase hex, or `null`. `granted_by_node` is the name of the node that handed out the lease.
+
+### Node status
+
+```bash
+curl -s localhost:4000/status
+```
+
+```json
+{"node":"shatter@127.0.0.1","cluster_nodes":[],"lease_count":3,"pool_count":1,"mnesia_status":"running"}
+```
+
+A snapshot of this node's view, taken when the request arrives:
+
+| Field | Type | Meaning |
+|-------|------|---------|
+| `node` | string | This node's name (`nonode@nohost` when not started as a distributed node) |
+| `cluster_nodes` | array of strings | The other nodes this node is connected to right now (`Node.list()`); empty on a single node |
+| `lease_count` | integer or `null` | Active leases, counted the same way as `GET /leases` |
+| `pool_count` | integer or `null` | All pools |
+| `mnesia_status` | string | `running`, `stopped` or `no_majority` |
+
+`mnesia_status` is `stopped` when Mnesia is not running on this node. It is `no_majority` when a table with majority enabled does not have a strict majority of its replicas reachable from this node, so writes to it would be refused. Majority is not enabled yet; it arrives with clustering (#11).
+
+The endpoint returns `200` whatever state the node is in, so it can be used to inspect a degraded node. A count that cannot be read (for example, because Mnesia is stopped) is `null`.
