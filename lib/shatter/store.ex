@@ -126,6 +126,32 @@ defmodule Shatter.Store do
     end
   end
 
+  @doc """
+  Deletes, in one transaction, every lease that is reclaimable at `now`: its
+  `expires_at` is before `now`, or its state is `:expired`. Returns the deleted
+  leases.
+
+  The condition is evaluated on the records read inside the transaction (under
+  a table write lock), and each record is removed with `delete_object/3`, so a
+  newer lease written to the same IP is never deleted. Concurrent callers (for
+  example the reapers on several nodes) serialize on the lock; whoever comes
+  second finds nothing left to delete.
+  """
+  @spec delete_expired(DateTime.t()) :: {:ok, [Lease.t()]} | {:error, term()}
+  def delete_expired(%DateTime{} = now) do
+    txn(fn ->
+      :mnesia.select(:leases, [{{:leases, :_, :_, :_, :_, :_, :_, :_, :_}, [], [:"$_"]}], :write)
+      |> Enum.filter(&reclaimable?(&1, now))
+      |> Enum.map(fn record ->
+        :ok = :mnesia.delete_object(:leases, record, :write)
+        record_to_lease(record)
+      end)
+    end)
+  end
+
+  defp reclaimable?({:leases, _ip, _mac, _expires_at, :expired, _, _, _, _}, _now), do: true
+  defp reclaimable?({:leases, _ip, _mac, expires_at, _state, _, _, _, _}, now), do: DateTime.compare(expires_at, now) == :lt
+
   # ── Pool API ───────────────────────────────────────────────────────────────
 
   @spec insert_pool(Pool.t()) :: :ok | {:error, term()}
