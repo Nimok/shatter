@@ -22,3 +22,6 @@ erl_crash.dump
 # Ignore package tarball (built via "mix hex.build").
 shatter-*.tar
 
+
+# Git worktrees created by Claude Code agents.
+/.claude/worktrees/
