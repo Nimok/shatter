@@ -39,7 +39,7 @@ defmodule Shatter.Allocator do
     active =
       :mnesia.index_read(:leases, mac, :mac)
       |> Enum.map(&record_to_lease/1)
-      |> Enum.filter(&(active?(&1, now) and Pool.contains?(pool, &1.ip)))
+      |> Enum.filter(&(Lease.active?(&1, now) and Pool.contains?(pool, &1.ip)))
 
     case active do
       [] -> {:error, :not_found}
@@ -56,14 +56,8 @@ defmodule Shatter.Allocator do
   defp taken_ips(now) do
     :mnesia.match_object({:leases, :_, :_, :_, :_, :_, :_, :_, :_})
     |> Enum.map(&record_to_lease/1)
-    |> Enum.filter(&active?(&1, now))
+    |> Enum.filter(&Lease.active?(&1, now))
     |> MapSet.new(& &1.ip)
-  end
-
-  # `expires_at` is the source of truth for whether a lease still holds its IP;
-  # the `:expired` state is only an explicit marker on top of that.
-  defp active?(%Lease{state: state, expires_at: expires_at}, now) do
-    state in [:offered, :bound] and DateTime.compare(expires_at, now) == :gt
   end
 
   defp build_lease(ip, mac, %Pool{lease_duration_seconds: dur}, now) do
