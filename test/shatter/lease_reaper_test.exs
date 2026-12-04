@@ -116,7 +116,7 @@ defmodule Shatter.LeaseReaperTest do
 
     delete_fun = fn _now ->
       send(parent, :swept)
-      {:error, {:no_majority, :leases}}
+      {:error, :no_majority}
     end
 
     reaper = start_reaper(interval_ms: 20, delete_fun: delete_fun)
@@ -125,7 +125,7 @@ defmodule Shatter.LeaseReaperTest do
       capture_log(fn ->
         assert_receive :swept, 1_000
         assert_receive :swept, 1_000
-        assert {:error, {:no_majority, :leases}} = LeaseReaper.sweep(reaper)
+        assert {:error, :no_majority} = LeaseReaper.sweep(reaper)
       end)
 
     assert log =~ "LeaseReaper: sweep aborted"

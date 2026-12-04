@@ -141,10 +141,10 @@ defmodule Shatter.TelemetryTest do
 
   # ── Quorum ─────────────────────────────────────────────────────────────────
 
-  test "a transaction aborted with no_majority emits :quorum_lost and logs a warning" do
+  test "a transaction aborted with no_majority returns :no_majority, emits :quorum_lost and logs a warning" do
     log =
       capture_log(fn ->
-        assert {:error, {:no_majority, :leases}} = Store.transaction(fn -> :mnesia.abort({:no_majority, :leases}) end)
+        assert {:error, :no_majority} = Store.transaction(fn -> :mnesia.abort({:no_majority, :leases}) end)
       end)
 
     assert_receive {:telemetry, [:shatter, :partition, :quorum_lost], @count, meta}

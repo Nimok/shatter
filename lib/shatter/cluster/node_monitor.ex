@@ -6,7 +6,10 @@ defmodule Shatter.Cluster.NodeMonitor do
   `[:shatter, :cluster, :node_up]` / `[:shatter, :cluster, :node_down]`
   (see `Shatter.Telemetry`).
 
-  It only observes: forming the cluster is `Shatter.Cluster`'s job.
+  On `nodeup` it also tells `Shatter.Store` (`Shatter.Store.peer_up/1`), which
+  checks the new peer against the Mnesia cluster. A node that joins the
+  cluster drives its own Mnesia join while it starts (see
+  `Shatter.Cluster.Formation`); discovery is `Shatter.Cluster`'s job.
   """
 
   use GenServer
@@ -27,6 +30,7 @@ defmodule Shatter.Cluster.NodeMonitor do
   def handle_info({:nodeup, node}, state) do
     Logger.info("Cluster: node joined", peer: node)
     Telemetry.node_up(node)
+    Shatter.Store.peer_up(node)
     {:noreply, state}
   end
 
