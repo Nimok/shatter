@@ -133,7 +133,7 @@ e2e/run.sh            # ~3 min the first time, then ~2.5 min; exits 1 on any FAI
 KEEP=1 e2e/run.sh     # leave the server container running afterwards to inspect it
 ```
 
-**Setup.** The script creates the Docker network `10.77.0.0/24`. It then starts Shatter in an `elixir` container on UDP port 67, built from a copy of your working tree with uncommitted changes included. Finally it seeds the pools from `e2e/seed.exs`, which uses 30 s leases. Every client runs on the same Docker network, where broadcasts work.
+**Setup.** The script creates the Docker network `10.77.0.0/24`. It then starts Shatter in an `elixir` container on UDP port 67, built from a copy of your working tree with uncommitted changes included. Finally it creates the pools in `e2e/pools.json` (30 s leases) through `POST /pools`, so the DHCP checks also cover pools created through the API. After the DHCP clients it checks `GET /leases`, `GET /status` and `DELETE /pools/:id` from another container. Every client runs on the same Docker network, where broadcasts work.
 
 | Client | What it checks |
 |--------|----------------|
@@ -146,7 +146,7 @@ Afterwards the runner fails if the server log contains any crash report.
 
 **Output.** Each line starts with `PASS`, `FAIL`, `GAP` or `NOTE`. A `GAP` is a known missing feature tied to an issue; it doesn't fail the run. Once the feature lands, turn that `GAP` into a hard check.
 
-**Adding a check.** Add a scenario function to `e2e/probe.py` and include it in the list at the bottom of the file. If it needs different pools, change `e2e/seed.exs` and the constants at the top of `probe.py` together.
+**Adding a check.** Add a scenario function to `e2e/probe.py` and include it in the list at the bottom of the file. If it needs different pools, change `e2e/pools.json` and the constants at the top of `probe.py` together.
 
 **Requirements and cleanup.** You need Docker. Compiled dependencies are cached in the Docker volumes `shatter-e2e-deps` and `shatter-e2e-build`; run `docker volume rm` on them to force a clean build.
 
