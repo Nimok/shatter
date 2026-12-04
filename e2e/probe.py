@@ -280,13 +280,16 @@ def s_other_server():
         return
     bcast(build(REQUEST, mac, xid, opts=[(50, ip(offer[0]["yiaddr"])), (54, ip("10.77.0.99"))]))
     check("REQUEST naming another server gets no reply", not collect(client, xid, mac))
+    # RFC 2131 §3.1 step 4: the client declined our offer, so it is withdrawn.
+    other, xid2 = rmac(), nx()
+    bcast(build(DISCOVER, other, xid2, opts=[(50, ip(offer[0]["yiaddr"]))]))
+    r = collect(client, xid2, other)
+    check("…and our offer is withdrawn: another client asking for that address is offered it",
+          r and r[0]["yiaddr"] == offer[0]["yiaddr"], r[0]["yiaddr"] if r else "no offer")
     bcast(build(REQUEST, mac, xid, opts=[(50, ip(offer[0]["yiaddr"])), (54, ip(SERVER))]))
     r = collect(client, xid, mac)
-    check("…a late REQUEST to us is checked against the store and ACKed (the offer is still this client's)",
-          r and r[0]["type"] == ACK and r[0]["yiaddr"] == offer[0]["yiaddr"],
-          NAMES.get(r[0]["type"]) if r else "no reply")
-    if r and r[0]["type"] == ACK:
-        acked.append((r[0]["yiaddr"], mac, time.time()))
+    check("…a late REQUEST to us for the withdrawn offer is not ACKed",
+          not (r and r[0]["type"] == ACK), NAMES.get(r[0]["type"]) if r else "no reply")
 
 
 def s_nak():
@@ -393,9 +396,14 @@ def s_init_reboot():
     check("INIT-REBOOT for an address leased to another MAC is NAKed",
           r and r[0]["type"] == NAK and r[0]["yiaddr"] == "0.0.0.0", reply_name(r))
     stranger, xid = rmac(), nx()
+    bcast(build(REQUEST, stranger, xid, opts=[(50, ip("192.168.7.7"))]))
+    r = collect(client, xid, stranger)
+    check("INIT-REBOOT for an address on another subnet is NAKed", r and r[0]["type"] == NAK, reply_name(r))
+    stranger, xid = rmac(), nx()
     bcast(build(REQUEST, stranger, xid, opts=[(50, ip("10.77.0.5"))]))
     r = collect(client, xid, stranger)
-    check("INIT-REBOOT for an address outside the client's network is NAKed", r and r[0]["type"] == NAK, reply_name(r))
+    check("INIT-REBOOT for an address on our subnet but outside our range gets no reply (split scope)",
+          not r, reply_name(r))
 
 
 def s_release():
