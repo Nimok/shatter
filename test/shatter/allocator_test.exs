@@ -3,12 +3,6 @@ defmodule Shatter.AllocatorTest do
 
   alias Shatter.{Allocator, Pool, Store}
 
-  setup do
-    {:atomic, :ok} = :mnesia.clear_table(:leases)
-    {:atomic, :ok} = :mnesia.clear_table(:pools)
-    :ok
-  end
-
   @pool %Pool{
     id: :test_pool,
     range_start: {192, 168, 1, 100},
@@ -20,6 +14,14 @@ defmodule Shatter.AllocatorTest do
   }
 
   @mac <<0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF>>
+
+  # The allocator checks inside its transaction that the pool still exists.
+  setup do
+    {:atomic, :ok} = :mnesia.clear_table(:leases)
+    {:atomic, :ok} = :mnesia.clear_table(:pools)
+    :ok = Store.insert_pool(@pool)
+    :ok
+  end
 
   test "first allocation returns ok with a lease" do
     assert {:ok, lease} = Allocator.allocate(@mac, @pool)
@@ -66,6 +68,7 @@ defmodule Shatter.AllocatorTest do
 
   test "an active lease in another pool is not reused for the same MAC" do
     other_pool = %{@pool | id: :other_pool, range_start: {10, 1, 0, 10}, range_end: {10, 1, 0, 12}, gateway: {10, 1, 0, 1}}
+    :ok = Store.insert_pool(other_pool)
 
     assert {:ok, in_first} = Allocator.allocate(@mac, @pool)
     assert {:ok, in_other} = Allocator.allocate(@mac, other_pool)

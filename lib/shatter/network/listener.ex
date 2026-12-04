@@ -89,6 +89,7 @@ defmodule Shatter.Network.Listener do
 
     case DynamicSupervisor.start_child(state.handler_supervisor, {RequestHandler, handler_opts}) do
       {:ok, _} -> :ok
+      :ignore -> :ok
       {:error, reason} -> Logger.warning("DHCP listener: failed to start handler for xid #{packet.xid}: #{inspect(reason)}")
     end
   end

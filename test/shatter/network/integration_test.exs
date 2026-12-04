@@ -401,7 +401,7 @@ defmodule Shatter.Network.IntegrationTest do
 
   # ── REQUEST edge cases ─────────────────────────────────────────────────────
 
-  test "REQUEST naming another server is not ACKed and leaves the lease offered", %{port: port, sup: sup} do
+  test "REQUEST naming another server is not ACKed and withdraws our offer", %{port: port, sup: sup} do
     client = open_client()
     xid = send_discover(client, @mac_a, port)
     offer = recv_packet(client)
@@ -410,7 +410,49 @@ defmodule Shatter.Network.IntegrationTest do
 
     refute_packet(client)
     assert eventually(fn -> DynamicSupervisor.count_children(sup).active == 0 end)
+    assert {:error, :not_found} = Store.get_lease_by_ip(offer.yiaddr)
+
+    :gen_udp.close(client)
+  end
+
+  test "an offer that is never answered is withdrawn when the exchange times out", %{port: port, sup: sup} do
+    client = open_client()
+    send_discover(client, @mac_a, port)
+    offer = recv_packet(client)
     assert {:ok, %{state: :offered}} = Store.get_lease_by_ip(offer.yiaddr)
+
+    # The test handler timeout is 1 s.
+    assert eventually(fn -> DynamicSupervisor.count_children(sup).active == 0 end, 200)
+    assert {:error, :not_found} = Store.get_lease_by_ip(offer.yiaddr)
+
+    :gen_udp.close(client)
+  end
+
+  test "a re-DISCOVER while bound that is never answered keeps the bound lease", %{port: port, sup: sup} do
+    client = open_client()
+    xid = send_discover(client, @mac_a, port)
+    offer = recv_packet(client)
+    send_request(client, @mac_a, xid, offer.yiaddr, port)
+    _ack = recv_packet(client)
+
+    send_discover(client, @mac_a, port)
+    _offer2 = recv_packet(client)
+    assert eventually(fn -> DynamicSupervisor.count_children(sup).active == 0 end, 200)
+
+    assert {:ok, %{state: :bound, mac: @mac_a}} = Store.get_lease_by_ip(offer.yiaddr)
+
+    :gen_udp.close(client)
+  end
+
+  test "an offer holds its address only for offer_hold_seconds, not a full lease", %{port: port} do
+    client = open_client()
+    send_discover(client, @mac_a, port)
+    offer = recv_packet(client)
+    {:ok, offered} = Store.get_lease_by_ip(offer.yiaddr)
+
+    hold = Application.get_env(:shatter, :offer_hold_seconds, 60)
+    assert DateTime.diff(offered.expires_at, DateTime.utc_now()) <= hold
+    assert hold < @pool.lease_duration_seconds
 
     :gen_udp.close(client)
   end

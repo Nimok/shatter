@@ -78,6 +78,7 @@ defmodule Shatter.LeaseReaperTest do
 
   test "an IP freed by the reaper is immediately reallocatable to a new MAC" do
     reaper = start_reaper()
+    :ok = Store.insert_pool(@one_ip_pool)
     assert {:ok, original} = Allocator.allocate(@mac, @one_ip_pool)
     :ok = Store.update_lease(%{original | expires_at: DateTime.add(DateTime.utc_now(), -1, :second)})
 

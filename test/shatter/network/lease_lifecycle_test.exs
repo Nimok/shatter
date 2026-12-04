@@ -152,6 +152,18 @@ defmodule Shatter.Network.LeaseLifecycleTest do
     assert %Lease{mac: @mac_b, state: :bound} = lease!(offer.yiaddr)
   end
 
+  test "REQUEST for an offer whose pool was deleted in the meantime is NAKed and nothing is bound", ctx do
+    xid = send_msg(ctx, @discover, @mac_a)
+    offer = recv(ctx)
+    :ok = Store.delete_pool(@pool.id)
+
+    send_msg(ctx, @request, @mac_a, xid: xid, options: [{50, offer.yiaddr}, {54, @server_ip}])
+    nak = recv(ctx)
+
+    assert type(nak) == @nak
+    refute match?({:ok, %Lease{state: :bound}}, Store.get_lease_by_ip(offer.yiaddr))
+  end
+
   test "REQUEST for an offer that expired but was not taken is ACKed", ctx do
     xid = send_msg(ctx, @discover, @mac_a)
     offer = recv(ctx)
@@ -232,6 +244,14 @@ defmodule Shatter.Network.LeaseLifecycleTest do
     assert type(nak) == @nak
   end
 
+  test "INIT-REBOOT for an address on the right subnet but outside our range gets no reply (split scope)", ctx do
+    # 10.0.0.200 is on the pool's /24 but outside 10.0.0.100-110: another
+    # server on the segment may own it, so a NAK would knock its client off.
+    send_msg(ctx, @request, @mac_a, options: [{50, {10, 0, 0, 200}}])
+
+    refute_reply()
+  end
+
   test "INIT-REBOOT with no record of the client gets no reply", ctx do
     send_msg(ctx, @request, @mac_a, options: [{50, {10, 0, 0, 104}}])
 
@@ -299,6 +319,22 @@ defmodule Shatter.Network.LeaseLifecycleTest do
 
     assert type(nak) == @nak
     assert %Lease{mac: @mac_b, state: :bound} = lease!(ip)
+  end
+
+  test "RENEWING that also carries options 50 and 54 is treated as RENEWING, not INIT-REBOOT", ctx do
+    # A relayed client's address is in a non-local pool; its unicast renewal
+    # arrives with giaddr 0. INIT-REBOOT handling would pick the local pool by
+    # giaddr and NAK.
+    relay_pool = %{@pool | id: :relay_pool, range_start: {10, 1, 0, 10}, range_end: {10, 1, 0, 20}, gateway: {10, 1, 0, 1}, local: false}
+    :ok = Store.insert_pool(relay_pool)
+    put_lease({10, 1, 0, 15}, @mac_a, :bound, 600)
+
+    send_msg(ctx, @request, @mac_a, ciaddr: {10, 1, 0, 15}, options: [{50, {10, 1, 0, 15}}, {54, @server_ip}])
+    ack = recv(ctx)
+
+    assert type(ack) == @ack
+    assert ack.yiaddr == {10, 1, 0, 15}
+    assert seconds_left(lease!({10, 1, 0, 15})) > 86_000
   end
 
   test "RENEWING with no record of the client gets no reply", ctx do

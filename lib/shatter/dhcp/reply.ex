@@ -49,6 +49,9 @@ defmodule Shatter.DHCP.Reply do
   @spec destination(map(), map()) :: {:inet.ip4_address(), :inet.port_number()}
   def destination(request, reply) do
     cond do
+      # §4.3.5: the ACK to an INFORM goes straight to ciaddr, even when relayed —
+      # a relay would forward a reply with yiaddr 0 nowhere useful.
+      inform_ack?(reply) and request.ciaddr != @zero -> {request.ciaddr, 68}
       request.giaddr != @zero -> {request.giaddr, 67}
       List.keyfind(reply.options, 53, 0) == {53, @nak} -> {@broadcast, 68}
       request.ciaddr != @zero -> {request.ciaddr, 68}
@@ -57,6 +60,8 @@ defmodule Shatter.DHCP.Reply do
   end
 
   # ── Private ────────────────────────────────────────────────────────────────
+
+  defp inform_ack?(reply), do: List.keyfind(reply.options, 53, 0) == {53, @ack} and Map.get(reply, :yiaddr) == @zero
 
   defp base(request) do
     %{

@@ -32,6 +32,7 @@ defmodule Shatter.TelemetryTest do
   setup do
     {:atomic, :ok} = :mnesia.clear_table(:leases)
     {:atomic, :ok} = :mnesia.clear_table(:pools)
+    :ok = Store.insert_pool(@pool)
 
     test_pid = self()
     handler_id = {__MODULE__, make_ref()}

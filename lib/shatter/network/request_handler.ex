@@ -15,7 +15,7 @@ defmodule Shatter.Network.RequestHandler do
 
   require Logger
 
-  alias Shatter.{Allocator, DHCP.Packet, DHCP.Reply, Store, Telemetry}
+  alias Shatter.{Allocator, DHCP.Packet, DHCP.Reply, Pool, Store, Telemetry}
 
   @default_timeout 30_000
   @zero {0, 0, 0, 0}
@@ -66,7 +66,8 @@ defmodule Shatter.Network.RequestHandler do
         {:ok, state, {:continue, :send_offer}}
 
       true ->
-        {:stop, :normal}
+        # Another handler owns this exchange already (a retransmission raced it).
+        :ignore
     end
   end
 
@@ -110,8 +111,10 @@ defmodule Shatter.Network.RequestHandler do
   def handle_cast({:request, request}, state) do
     cond do
       not addressed_to_us?(request, state.server_ip) ->
-        # The client accepted another server's offer.
-        Logger.debug("DHCP: client chose server #{:inet.ntoa(ip_option(request, 54))}")
+        # The client accepted another server's offer: ours is declined
+        # (RFC 2131 §3.1 step 4), so free the address.
+        Logger.debug("DHCP: client chose server #{:inet.ntoa(ip_option(request, 54))}; offer withdrawn")
+        withdraw_offer(state)
 
       requested_ip(request) != state.lease.ip ->
         nak(state, request, "requested #{:inet.ntoa(requested_ip(request))}, not the offered address")
@@ -125,9 +128,12 @@ defmodule Shatter.Network.RequestHandler do
 
   @impl true
   def handle_info(:timeout, state) do
-    Logger.debug("DHCP: no REQUEST within #{state.timeout} ms; exchange ended")
+    Logger.debug("DHCP: no REQUEST within #{state.timeout} ms; exchange ended, offer withdrawn")
+    withdraw_offer(state)
     {:stop, :normal, state}
   end
+
+  def handle_info(_message, state), do: {:noreply, state, state.timeout}
 
   # ── One-shot messages ──────────────────────────────────────────────────────
 
@@ -142,16 +148,18 @@ defmodule Shatter.Network.RequestHandler do
       server_id != nil and server_id != state.server_ip ->
         Logger.debug("DHCP: REQUEST for server #{:inet.ntoa(server_id)} ignored")
 
-      # SELECTING after our exchange ended (timed out), or INIT-REBOOT: the
-      # client asks for `requested` on the network giaddr identifies.
-      requested != nil and (server_id != nil or request.ciaddr == @zero) ->
-        put_ip(requested)
-        confirm(state, request, requested)
-
       # RENEWING (unicast) or REBINDING (broadcast): extend the lease on ciaddr.
+      # A non-zero ciaddr decides the state (RFC 2131 table 4), even if the
+      # client also sent options 50 and 54, as some do.
       request.ciaddr != @zero ->
         put_ip(request.ciaddr)
         renew(state, request)
+
+      # SELECTING after our exchange ended (timed out), or INIT-REBOOT: the
+      # client asks for `requested` on the network giaddr identifies.
+      requested != nil ->
+        put_ip(requested)
+        confirm(state, request, requested)
 
       true ->
         Logger.debug("DHCP: REQUEST with neither requested IP nor ciaddr ignored")
@@ -202,14 +210,21 @@ defmodule Shatter.Network.RequestHandler do
 
   defp handle_message(_type, _packet, _state), do: :ok
 
-  # INIT-REBOOT (§4.3.2): NAK an address that is wrong for the client's network
-  # or held by someone else; stay silent if we have no record of the client.
+  # INIT-REBOOT (§4.3.2): NAK an address on the wrong subnet for the client's
+  # network, or held by someone else. An address on the right subnet but outside
+  # our range may belong to another server on the segment (split scope): stay
+  # silent, as we do when we have no record of the client.
   defp confirm(state, request, ip) do
     with {:ok, pool} <- Store.find_pool_for_giaddr(request.giaddr) do
-      if Shatter.Pool.contains?(pool, ip) do
-        grant(state, request, pool, Allocator.renew(trim_chaddr(request), ip, pool, client_opts(request)))
-      else
-        nak(state, request, "address is outside pool #{inspect(pool.id)}")
+      cond do
+        not Pool.same_subnet?(pool, ip) ->
+          nak(state, request, "address is not on the subnet of pool #{inspect(pool.id)}")
+
+        not Pool.contains?(pool, ip) ->
+          Logger.debug("DHCP: requested address is outside our range; REQUEST ignored")
+
+        true ->
+          grant(state, request, pool, Allocator.renew(trim_chaddr(request), ip, pool, client_opts(request)))
       end
     end
   end
@@ -231,6 +246,7 @@ defmodule Shatter.Network.RequestHandler do
   end
 
   defp grant(state, request, _pool, {:error, :taken}), do: nak(state, request, "address is held for another client")
+  defp grant(state, request, _pool, {:error, :no_pool}), do: nak(state, request, "the pool was deleted")
 
   defp grant(_state, _request, _pool, {:error, :not_found}),
     do: Logger.debug("DHCP: no record of this client on the address; REQUEST ignored")
@@ -252,6 +268,15 @@ defmodule Shatter.Network.RequestHandler do
   defp inform_pool(%{giaddr: giaddr}), do: Store.find_pool_for_giaddr(giaddr)
 
   # ── Helpers ────────────────────────────────────────────────────────────────
+
+  defp withdraw_offer(%{lease: %{ip: ip}, packet: discover}) do
+    case Allocator.withdraw_offer(trim_chaddr(discover), ip) do
+      :ok -> :ok
+      {:error, reason} -> Logger.warning("DHCP: could not withdraw offer of #{:inet.ntoa(ip)}: #{inspect(reason)}")
+    end
+  end
+
+  defp withdraw_offer(_state), do: :ok
 
   defp addressed_to_us?(request, server_ip), do: ip_option(request, 54) in [nil, server_ip]
 

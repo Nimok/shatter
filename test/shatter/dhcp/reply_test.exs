@@ -18,6 +18,13 @@ defmodule Shatter.DHCP.ReplyTest do
       assert Reply.destination(req, Reply.nak(req, @server)) == {{10, 1, 0, 1}, 67}
     end
 
+    test "the ACK to a relayed INFORM goes straight to ciaddr:68 (§4.3.5), not to the relay" do
+      req = request(giaddr: {10, 1, 0, 1}, ciaddr: {10, 1, 0, 50})
+      pool = %Shatter.Pool{id: :p, range_start: {10, 1, 0, 10}, range_end: {10, 1, 0, 20}, subnet_mask: {255, 255, 255, 0},
+                           gateway: {10, 1, 0, 1}, dns_servers: [{1, 1, 1, 1}], lease_duration_seconds: 60}
+      assert Reply.destination(req, Reply.inform_ack(req, pool, @server)) == {{10, 1, 0, 50}, 68}
+    end
+
     test "a NAK without a relay is always broadcast" do
       req = request(ciaddr: {10, 0, 0, 50})
       assert Reply.destination(req, Reply.nak(req, @server)) == {@bcast, 68}
