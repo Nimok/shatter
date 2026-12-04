@@ -1,3 +1,9 @@
+## Verifying DHCP behaviour
+
+After changing anything on the DHCP path (`lib/shatter/dhcp`, `lib/shatter/network`, `Allocator`, `Store`, `Lease`, `Pool`), run `e2e/run.sh` in addition to `mix test` (Docker required, ~3 min; see README "DHCP compliance tests"). It drives the server with real, independent DHCP clients; a `GAP` line is a known missing feature, a `FAIL` is a regression.
+
+After changing clustering or Mnesia handling (`Store`, `lib/shatter/cluster`, `Allocator`, `config/runtime.exs`, `rel/`), also run `e2e/cluster.sh` (~4-5 min; three nodes, partition, heal, restart; see README "Cluster tests"). `mix test` includes multi-node `:peer` tests (tag `:cluster`).
+
 ## Agent skills
 
 ### Issue tracker

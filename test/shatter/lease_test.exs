@@ -47,4 +47,23 @@ defmodule Shatter.LeaseTest do
     {:ok, expired} = Lease.transition(offered_lease(), :expired)
     assert {:error, :invalid_transition} = Lease.transition(expired, :offered)
   end
+
+  describe "active?/2" do
+    @before_expiry ~U[2026-04-30 23:59:59Z]
+
+    test "offered and bound leases are active before expires_at" do
+      assert Lease.active?(offered_lease(), @before_expiry)
+      assert Lease.active?(%{offered_lease() | state: :bound}, @before_expiry)
+    end
+
+    test "a lease is inactive at and after expires_at, whatever its state" do
+      lease = %{offered_lease() | state: :bound}
+      refute Lease.active?(lease, lease.expires_at)
+      refute Lease.active?(lease, ~U[2026-05-02 00:00:00Z])
+    end
+
+    test "an :expired lease is inactive even before expires_at" do
+      refute Lease.active?(%{offered_lease() | state: :expired}, @before_expiry)
+    end
+  end
 end

@@ -8,7 +8,7 @@ defmodule Shatter.LeaseSupervisor do
   @impl true
   def init(:ok) do
     children = [
-      {Shatter.LeaseReaper, []}
+      {Shatter.LeaseReaper, name: Shatter.LeaseReaper}
     ]
 
     Supervisor.init(children, strategy: :one_for_one)

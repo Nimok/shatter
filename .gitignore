@@ -19,6 +19,12 @@ erl_crash.dump
 # Also ignore archive artifacts (built via "mix archive.build").
 *.ez
 
+# Mnesia disc copies of local named nodes (default directory Mnesia.<node>).
+/Mnesia.*/
+
 # Ignore package tarball (built via "mix hex.build").
 shatter-*.tar
 
+
+# Git worktrees created by Claude Code agents.
+/.claude/worktrees/

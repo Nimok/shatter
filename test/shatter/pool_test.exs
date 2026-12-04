@@ -22,4 +22,14 @@ defmodule Shatter.PoolTest do
              {10, 0, 0, 3}
            ]
   end
+
+  test "contains? is true for IPs inside the range, inclusive" do
+    assert Pool.contains?(small_pool(), {10, 0, 0, 1})
+    assert Pool.contains?(small_pool(), {10, 0, 0, 3})
+  end
+
+  test "contains? is false for IPs outside the range" do
+    refute Pool.contains?(small_pool(), {10, 0, 0, 4})
+    refute Pool.contains?(small_pool(), {10, 0, 1, 2})
+  end
 end
