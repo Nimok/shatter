@@ -15,7 +15,7 @@ defmodule Shatter.Network.RequestHandler do
 
   require Logger
 
-  alias Shatter.{Allocator, DHCP.Packet, DHCP.Reply, Store}
+  alias Shatter.{Allocator, DHCP.Packet, DHCP.Reply, Store, Telemetry}
 
   @default_timeout 30_000
   @zero {0, 0, 0, 0}
@@ -53,6 +53,11 @@ defmodule Shatter.Network.RequestHandler do
       server_ip: Keyword.get(opts, :server_ip, @zero)
     }
 
+    # Every log line of this exchange carries the client's MAC and this node;
+    # `ip` is added once the address is known (see put_ip/1).
+    Logger.metadata(mac: Telemetry.format_mac(trim_chaddr(packet)), node: node())
+    Logger.debug("DHCP: #{type_name(message_type(packet))} received, xid #{packet.xid}")
+
     cond do
       message_type(packet) != @discover ->
         {:ok, state, {:continue, :one_shot}}
@@ -71,11 +76,15 @@ defmodule Shatter.Network.RequestHandler do
 
     with {:ok, pool} <- Store.find_pool_for_giaddr(discover.giaddr),
          {:ok, lease} <- Allocator.allocate(trim_chaddr(discover), pool, [{:requested_ip, ip_option(discover, 50)} | client_opts(discover)]) do
+      put_ip(lease.ip)
       offer = Reply.offer(discover, lease, pool, state.server_ip)
       send_reply(state, discover, offer)
+      Logger.info("DHCP: OFFER sent")
+      Logger.debug("DHCP: offered from pool #{inspect(pool.id)}, xid #{discover.xid}, lease until #{lease.expires_at}")
       {:noreply, %{state | lease: lease, pool: pool, offer: offer}, state.timeout}
     else
       {:error, :no_pool} ->
+        Logger.debug("DHCP: no pool for giaddr #{:inet.ntoa(discover.giaddr)}; DISCOVER ignored")
         {:stop, :normal, state}
 
       {:error, reason} ->
@@ -93,6 +102,7 @@ defmodule Shatter.Network.RequestHandler do
   @impl true
   def handle_cast({:discover, discover}, state) do
     send_reply(state, discover, state.offer)
+    Logger.debug("DHCP: DISCOVER retransmitted, OFFER resent")
     {:noreply, state, state.timeout}
   end
 
@@ -101,10 +111,10 @@ defmodule Shatter.Network.RequestHandler do
     cond do
       not addressed_to_us?(request, state.server_ip) ->
         # The client accepted another server's offer.
-        :ok
+        Logger.debug("DHCP: client chose server #{:inet.ntoa(ip_option(request, 54))}")
 
       requested_ip(request) != state.lease.ip ->
-        send_reply(state, request, Reply.nak(request, state.server_ip))
+        nak(state, request, "requested #{:inet.ntoa(requested_ip(request))}, not the offered address")
 
       true ->
         grant(state, request, state.pool, Allocator.bind(trim_chaddr(request), state.lease.ip, state.pool, client_opts(request)))
@@ -115,6 +125,7 @@ defmodule Shatter.Network.RequestHandler do
 
   @impl true
   def handle_info(:timeout, state) do
+    Logger.debug("DHCP: no REQUEST within #{state.timeout} ms; exchange ended")
     {:stop, :normal, state}
   end
 
@@ -129,19 +140,21 @@ defmodule Shatter.Network.RequestHandler do
     cond do
       # SELECTING, but the client chose another server.
       server_id != nil and server_id != state.server_ip ->
-        :ok
+        Logger.debug("DHCP: REQUEST for server #{:inet.ntoa(server_id)} ignored")
 
       # SELECTING after our exchange ended (timed out), or INIT-REBOOT: the
       # client asks for `requested` on the network giaddr identifies.
       requested != nil and (server_id != nil or request.ciaddr == @zero) ->
+        put_ip(requested)
         confirm(state, request, requested)
 
       # RENEWING (unicast) or REBINDING (broadcast): extend the lease on ciaddr.
       request.ciaddr != @zero ->
+        put_ip(request.ciaddr)
         renew(state, request)
 
       true ->
-        :ok
+        Logger.debug("DHCP: REQUEST with neither requested IP nor ciaddr ignored")
     end
   end
 
@@ -152,21 +165,38 @@ defmodule Shatter.Network.RequestHandler do
 
     with true <- ip_option(decline, 54) in [nil, state.server_ip],
          ip when ip != nil <- ip_option(decline, 50),
+         _ = put_ip(ip),
          {:ok, pool} <- Store.find_pool_for_ip(ip),
          {:ok, _} <- Allocator.decline(mac, ip, pool) do
-      Logger.warning("DHCP: #{format_mac(mac)} declined #{:inet.ntoa(ip)} (in use on the network); withheld for #{pool.lease_duration_seconds} s")
+      Logger.warning("DHCP: #{Telemetry.format_mac(mac)} declined #{:inet.ntoa(ip)} (in use on the network); withheld for #{pool.lease_duration_seconds} s")
+    else
+      other -> Logger.debug("DHCP: DECLINE ignored: #{inspect(other)}")
     end
   end
 
   # §4.3.4: the client gives its address back; no reply.
   defp handle_message(@release, release, state) do
-    if ip_option(release, 54) == state.server_ip, do: Allocator.release(trim_chaddr(release), release.ciaddr)
+    put_ip(release.ciaddr)
+
+    with true <- ip_option(release, 54) == state.server_ip,
+         {:ok, _} <- Allocator.release(trim_chaddr(release), release.ciaddr) do
+      Logger.info("DHCP: RELEASE, address freed")
+    else
+      other -> Logger.debug("DHCP: RELEASE ignored: #{inspect(other)}")
+    end
   end
 
   # §4.3.5: the client has an address already and wants configuration only.
   defp handle_message(@inform, inform, state) do
-    with {:ok, pool} <- inform_pool(inform) do
-      send_reply(state, inform, Reply.inform_ack(inform, pool, state.server_ip))
+    put_ip(inform.ciaddr)
+
+    case inform_pool(inform) do
+      {:ok, pool} ->
+        send_reply(state, inform, Reply.inform_ack(inform, pool, state.server_ip))
+        Logger.info("DHCP: INFORM answered")
+
+      {:error, reason} ->
+        Logger.debug("DHCP: INFORM ignored: #{inspect(reason)}")
     end
   end
 
@@ -179,7 +209,7 @@ defmodule Shatter.Network.RequestHandler do
       if Shatter.Pool.contains?(pool, ip) do
         grant(state, request, pool, Allocator.renew(trim_chaddr(request), ip, pool, client_opts(request)))
       else
-        send_reply(state, request, Reply.nak(request, state.server_ip))
+        nak(state, request, "address is outside pool #{inspect(pool.id)}")
       end
     end
   end
@@ -194,14 +224,24 @@ defmodule Shatter.Network.RequestHandler do
 
   # ACK what the allocator granted, NAK an address held for someone else, and
   # stay silent when we have no record of the client.
-  defp grant(state, request, pool, {:ok, lease}), do: send_reply(state, request, Reply.ack(request, lease, pool, state.server_ip))
+  defp grant(state, request, pool, {:ok, lease}) do
+    send_reply(state, request, Reply.ack(request, lease, pool, state.server_ip))
+    Logger.info("DHCP: ACK sent")
+    Logger.debug("DHCP: bound in pool #{inspect(pool.id)} until #{lease.expires_at}, xid #{request.xid}")
+  end
 
-  defp grant(state, request, _pool, {:error, :taken}), do: send_reply(state, request, Reply.nak(request, state.server_ip))
+  defp grant(state, request, _pool, {:error, :taken}), do: nak(state, request, "address is held for another client")
 
-  defp grant(_state, _request, _pool, {:error, :not_found}), do: :ok
+  defp grant(_state, _request, _pool, {:error, :not_found}),
+    do: Logger.debug("DHCP: no record of this client on the address; REQUEST ignored")
 
   defp grant(_state, request, _pool, {:error, reason}),
     do: Logger.warning("DHCP handler: REQUEST for xid #{request.xid} failed: #{inspect(reason)}")
+
+  defp nak(state, request, why) do
+    send_reply(state, request, Reply.nak(request, state.server_ip))
+    Logger.info("DHCP: NAK sent: #{why}")
+  end
 
   defp inform_pool(%{giaddr: @zero, ciaddr: ciaddr}) do
     # A client on our own segment with an address outside every pool still
@@ -260,5 +300,12 @@ defmodule Shatter.Network.RequestHandler do
   # `hlen` comes off the wire; clamp it so a bogus value can't raise.
   defp trim_chaddr(%{chaddr: chaddr, hlen: hlen}), do: binary_part(chaddr, 0, min(hlen, byte_size(chaddr)))
 
-  defp format_mac(mac), do: Enum.map_join(:binary.bin_to_list(mac), ":", &Base.encode16(<<&1>>, case: :lower))
+  defp put_ip({_, _, _, _} = ip), do: Logger.metadata(ip: to_string(:inet.ntoa(ip)))
+
+  defp type_name(@discover), do: "DISCOVER"
+  defp type_name(@request), do: "REQUEST"
+  defp type_name(@decline), do: "DECLINE"
+  defp type_name(@release), do: "RELEASE"
+  defp type_name(@inform), do: "INFORM"
+  defp type_name(type), do: "message type #{inspect(type)}"
 end
