@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+# End-to-end DHCP compliance check: Shatter on port 67 in one container, three
+# independent DHCP clients in others, all on one docker bridge network (so
+# broadcasts work, which Docker Desktop does not give you towards the host).
+#
+#   e2e/run.sh            # ~3 min; exits 1 if any check FAILs
+#
+# Clients:
+#   1. busybox udhcpc      a real client: one full DISCOVER/OFFER/REQUEST/ACK
+#   2. nmap                broadcast-dhcp-discover, a second independent parser
+#   3. busybox udhcpc      70 s against 30 s leases: renew, rebind, expiry, re-lease
+#   4. e2e/probe.py        hand-written client: wire format + edge cases
+# Then the server log is checked for crashes.
+#
+# Env: DOCKER (docker binary, default "docker"), KEEP=1 (leave the server
+# running afterwards for poking at; remove with `docker rm -f shatter-e2e-server`).
+# Compiled deps are cached in the docker volumes shatter-e2e-deps and
+# shatter-e2e-build; `docker volume rm` them to force a clean build.
+set -uo pipefail
+
+D="${DOCKER:-docker}"
+E2E="$(cd "$(dirname "$0")" && pwd)"
+REPO="$(cd "$E2E/.." && pwd)"
+NET=shatter-e2e
+SERVER=shatter-e2e-server
+ELIXIR=elixir:1.19
+BUSYBOX=busybox:1.36
+PYTHON=python:3.12-slim
+NMAP=instrumentisto/nmap:7.98
+
+pass=0 fail=0 gap=0
+ok()   { echo "PASS $*"; pass=$((pass + 1)); }
+bad()  { echo "FAIL $*"; fail=$((fail + 1)); }
+known(){ echo "GAP  $*"; gap=$((gap + 1)); }
+
+cleanup() {
+  [ "${KEEP:-0}" = 1 ] && { echo "KEEP=1: server left running as $SERVER on $NET"; return; }
+  $D rm -f "$SERVER" >/dev/null 2>&1
+  $D network rm "$NET" >/dev/null 2>&1
+}
+trap cleanup EXIT
+
+$D rm -f "$SERVER" >/dev/null 2>&1
+$D network rm "$NET" >/dev/null 2>&1
+for image in $ELIXIR $BUSYBOX $PYTHON $NMAP; do
+  $D image inspect "$image" >/dev/null 2>&1 || $D pull -q "$image" >/dev/null || { echo "cannot pull $image"; exit 2; }
+done
+$D network create --subnet 10.77.0.0/24 --ip-range 10.77.0.0/26 --gateway 10.77.0.1 "$NET" >/dev/null || exit 2
+
+# ── Server ───────────────────────────────────────────────────────────────────
+# A copy of the working tree (uncommitted changes included), never the host's
+# _build/deps, with e2e/server_config.exs as its dev config.
+$D run -d --name "$SERVER" --network "$NET" --ip 10.77.0.2 \
+  -v "$REPO":/src:ro -v shatter-e2e-deps:/work/deps -v shatter-e2e-build:/work/_build "$ELIXIR" bash -c '
+    set -e
+    tar -C /src --exclude=./_build --exclude=./deps -cf - . | tar -C /work -xf -
+    cp /work/e2e/server_config.exs /work/config/dev.exs
+    cd /work
+    mix local.hex --force >/dev/null && mix local.rebar --force >/dev/null
+    mix deps.get >/dev/null && mix compile >/dev/null 2>&1
+    exec mix run --no-halt /work/e2e/seed.exs' >/dev/null || exit 2
+
+for _ in $(seq 1 300); do
+  $D logs "$SERVER" 2>&1 | grep -q SEEDED && break
+  $D ps -q --filter "name=$SERVER" | grep -q . || break
+  sleep 1
+done
+if ! $D logs "$SERVER" 2>&1 | grep -q SEEDED; then
+  echo "server did not come up:"; $D logs "$SERVER" 2>&1 | tail -40; exit 2
+fi
+echo "server up on 10.77.0.2:67"
+
+# ── 1. udhcpc: one lease ─────────────────────────────────────────────────────
+echo; echo "== 1. busybox udhcpc: one full DORA"
+out=$($D run --rm --network "$NET" --cap-add NET_ADMIN -v "$E2E":/e2e:ro "$BUSYBOX" \
+  udhcpc -i eth0 -f -q -n -t 3 -T 2 -s /e2e/udhcpc-hook.sh 2>&1)
+echo "$out" | sed 's/^/   /'
+if echo "$out" | grep -q "udhcpc-hook: bound ip=10.77.0.1[01][0-9] mask=255.255.255.0 router=10.77.0.1 dns=1.1.1.1 8.8.8.8 lease=30 serverid=10.77.0.2"; then
+  ok "udhcpc obtained a lease with the expected mask, router, DNS, lease time and server id"
+else
+  bad "udhcpc did not obtain the expected lease"
+fi
+
+# ── 2. nmap ──────────────────────────────────────────────────────────────────
+echo; echo "== 2. nmap broadcast-dhcp-discover"
+out=$($D run --rm --network "$NET" --cap-add NET_ADMIN --cap-add NET_RAW "$NMAP" \
+  -e eth0 --script broadcast-dhcp-discover --script-args broadcast-dhcp-discover.timeout=5 2>&1)
+echo "$out" | grep "^|" | sed 's/^/   /'
+if echo "$out" | grep -q "DHCP Message Type: DHCPOFFER" && echo "$out" | grep -q "Server Identifier: 10.77.0.2" \
+   && echo "$out" | grep -q "IP Address Lease Time: 30s"; then
+  ok "nmap decoded a DHCPOFFER with server id and lease time"
+else
+  bad "nmap did not decode the expected DHCPOFFER"
+fi
+
+# ── 3. udhcpc over several lease periods ─────────────────────────────────────
+# Runs before the probe: the probe ends by filling the pool, which would starve it.
+echo; echo "== 3. busybox udhcpc for 70 s against 30 s leases"
+out=$($D run --rm --network "$NET" --cap-add NET_ADMIN -v "$E2E":/e2e:ro "$BUSYBOX" \
+  timeout 70 udhcpc -i eth0 -f -t 3 -T 2 -A 2 -s /e2e/udhcpc-hook.sh 2>&1)
+echo "$out" | grep -v "^udhcpc-hook" | sed 's/^/   /'
+obtained=$(echo "$out" | grep -c "obtained from 10.77.0.2")
+if echo "$out" | grep -q "leasefail"; then
+  bad "udhcpc failed to get a lease after losing one (leasefail)"
+elif [ "$obtained" -ge 2 ]; then
+  ok "udhcpc kept getting a lease across 70 s ($obtained leases)"
+else
+  bad "udhcpc obtained only $obtained lease(s) in 70 s"
+fi
+if echo "$out" | grep -q "lease lost"; then
+  known "udhcpc renewals are not answered, so its lease lapses every 30 s (issue #7)"
+else
+  ok "udhcpc renewed its lease without losing it"
+fi
+
+# ── 4. probe.py ──────────────────────────────────────────────────────────────
+echo; echo "== 4. e2e/probe.py: wire format and edge cases"
+out=$($D run --rm --network "$NET" --ip 10.77.0.3 -e ME=10.77.0.3 -v "$E2E":/e2e:ro "$PYTHON" \
+  python -I /e2e/probe.py 2>&1)
+status=$?
+echo "$out" | sed 's/^/   /'
+p=$(echo "$out" | grep -c "^PASS"); f=$(echo "$out" | grep -c "^FAIL"); g=$(echo "$out" | grep -c "^GAP")
+pass=$((pass + p)); fail=$((fail + f)); gap=$((gap + g))
+[ $status -ne 0 ] && [ "$f" -eq 0 ] && bad "probe.py exited $status without reporting a FAIL"
+
+# ── Server log ───────────────────────────────────────────────────────────────
+echo; echo "== server log"
+log=$($D logs "$SERVER" 2>&1)
+crashes=$(echo "$log" | grep -cE "terminating|\*\* \(")
+echo "$log" | grep -E "\[(warning|error)\]" | sed -E 's/^[0-9:.]+ //; s/xid [0-9]+/xid N/' | sort | uniq -c | sed 's/^/   /'
+if [ "$crashes" -eq 0 ]; then
+  ok "no process crashed in the server"
+else
+  bad "$crashes crash report(s) in the server log:"
+  echo "$log" | grep -E -A6 "terminating" | head -40 | sed 's/^/   /'
+fi
+
+echo
+echo "e2e: $pass pass, $fail fail, $gap known gaps"
+[ "$fail" -eq 0 ]
