@@ -1,12 +1,17 @@
 defmodule Shatter.API.Router do
   @moduledoc """
-  HTTP management API: pool CRUD and lease visibility. All responses are JSON.
+  HTTP management API: pool CRUD, lease visibility and node status. All
+  responses are JSON.
 
   Pools are written to Mnesia through `Shatter.Store`, so a pool created on one
   node is visible to every node in the cluster.
   """
 
-  use Plug.Router
+  # Options given to `init/1` are copied to `conn.assigns.router_opts`. The only
+  # option is `:status`, a zero-arity function returning a `Shatter.Store.status()`
+  # map (default `&Shatter.Store.status/0`); tests use it to simulate states such
+  # as Mnesia being stopped.
+  use Plug.Router, copy_opts_to_assign: :router_opts
 
   require Logger
 
@@ -71,6 +76,21 @@ defmodule Shatter.API.Router do
       {:error, reason} ->
         storage_error(conn, reason)
     end
+  end
+
+  # Never fails because of cluster or storage state: Store.status/0 does not
+  # raise, and reports counts it cannot read as null.
+  get "/status" do
+    status_fun = Keyword.get(conn.assigns.router_opts, :status, &Store.status/0)
+    status = status_fun.()
+
+    json(conn, 200, %{
+      node: Atom.to_string(node()),
+      cluster_nodes: Enum.map(Node.list(), &Atom.to_string/1),
+      lease_count: status.lease_count,
+      pool_count: status.pool_count,
+      mnesia_status: Atom.to_string(status.mnesia_status)
+    })
   end
 
   match _ do

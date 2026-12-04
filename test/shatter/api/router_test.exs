@@ -362,6 +362,91 @@ defmodule Shatter.API.RouterTest do
     end
   end
 
+  # ── GET /status ────────────────────────────────────────────────────────────
+
+  describe "GET /status" do
+    defp status_lease(ip, attrs) do
+      struct!(
+        %Lease{
+          ip: ip,
+          mac: <<0xAA, 0xBB, 0xCC, 0xDD, 0xEE, elem(ip, 3)>>,
+          expires_at: DateTime.add(DateTime.utc_now(), 3600, :second),
+          state: :bound
+        },
+        attrs
+      )
+    end
+
+    defp status_pool(id) do
+      %Pool{
+        id: id,
+        range_start: {10, 0, 0, 100},
+        range_end: {10, 0, 0, 110},
+        subnet_mask: {255, 255, 255, 0},
+        gateway: {10, 0, 0, 1},
+        dns_servers: [{1, 1, 1, 1}],
+        lease_duration_seconds: 3600,
+        local: false
+      }
+    end
+
+    defp status_with(status), do: Router.init(status: fn -> status end)
+
+    test "returns the node's snapshot with the documented shape on a single node" do
+      assert conn(:get, "/status") |> call() |> assert_json(200) == %{
+               "node" => Atom.to_string(node()),
+               "cluster_nodes" => [],
+               "lease_count" => 0,
+               "pool_count" => 0,
+               "mnesia_status" => "running"
+             }
+    end
+
+    test "cluster_nodes is empty on a single node" do
+      assert Node.list() == []
+      assert %{"cluster_nodes" => []} = conn(:get, "/status") |> call() |> assert_json(200)
+    end
+
+    test "lease_count counts only active leases" do
+      past = DateTime.add(DateTime.utc_now(), -60, :second)
+
+      :ok = Store.insert_lease(status_lease({10, 0, 0, 1}, state: :offered))
+      :ok = Store.insert_lease(status_lease({10, 0, 0, 2}, state: :bound))
+      :ok = Store.insert_lease(status_lease({10, 0, 0, 3}, state: :expired))
+      :ok = Store.insert_lease(status_lease({10, 0, 0, 4}, state: :bound, expires_at: past))
+      :ok = Store.insert_lease(status_lease({10, 0, 0, 5}, state: :offered, expires_at: past))
+
+      assert %{"lease_count" => 2} = conn(:get, "/status") |> call() |> assert_json(200)
+    end
+
+    test "pool_count counts every pool" do
+      :ok = Store.insert_pool(status_pool("a"))
+      :ok = Store.insert_pool(status_pool("b"))
+      :ok = Store.insert_pool(status_pool(:seeded))
+
+      assert %{"pool_count" => 3} = conn(:get, "/status") |> call() |> assert_json(200)
+    end
+
+    test "returns 200 with null counts when Mnesia is stopped" do
+      opts = status_with(%{mnesia_status: :stopped, lease_count: nil, pool_count: nil})
+
+      assert conn(:get, "/status") |> Router.call(opts) |> assert_json(200) == %{
+               "node" => Atom.to_string(node()),
+               "cluster_nodes" => [],
+               "lease_count" => nil,
+               "pool_count" => nil,
+               "mnesia_status" => "stopped"
+             }
+    end
+
+    test "returns 200 and reports no_majority when the node has lost quorum" do
+      opts = status_with(%{mnesia_status: :no_majority, lease_count: 4, pool_count: 1})
+
+      assert %{"mnesia_status" => "no_majority", "lease_count" => 4, "pool_count" => 1} =
+               conn(:get, "/status") |> Router.call(opts) |> assert_json(200)
+    end
+  end
+
   # ── Fallback ───────────────────────────────────────────────────────────────
 
   test "unknown routes return 404 with a JSON body" do
