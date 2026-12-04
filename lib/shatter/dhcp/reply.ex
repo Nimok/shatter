@@ -1,0 +1,85 @@
+defmodule Shatter.DHCP.Reply do
+  @moduledoc """
+  Builds server replies (as `Shatter.DHCP.Packet` maps) to a client message,
+  and works out where each one is sent (RFC 2131 §4.1).
+  """
+
+  import Bitwise, only: [|||: 2]
+
+  alias Shatter.{Lease, Pool}
+
+  @offer 2
+  @ack 5
+  @nak 6
+  @broadcast_flag 0x8000
+  @zero {0, 0, 0, 0}
+  @broadcast {255, 255, 255, 255}
+
+  @spec offer(map(), Lease.t(), Pool.t(), :inet.ip4_address()) :: map()
+  def offer(request, %Lease{} = lease, %Pool{} = pool, server_ip) do
+    %{base(request) | yiaddr: lease.ip, options: [{53, @offer} | lease_options(pool, server_ip)]}
+  end
+
+  @doc "ACK granting `lease`; ciaddr is echoed (non-zero for RENEWING / REBINDING)."
+  @spec ack(map(), Lease.t(), Pool.t(), :inet.ip4_address()) :: map()
+  def ack(request, %Lease{} = lease, %Pool{} = pool, server_ip) do
+    %{base(request) | ciaddr: request.ciaddr, yiaddr: lease.ip, options: [{53, @ack} | lease_options(pool, server_ip)]}
+  end
+
+  @doc "ACK to a DHCPINFORM (§4.3.5): configuration only — yiaddr 0, no lease time."
+  @spec inform_ack(map(), Pool.t(), :inet.ip4_address()) :: map()
+  def inform_ack(request, %Pool{} = pool, server_ip) do
+    %{base(request) | ciaddr: request.ciaddr, options: [{53, @ack} | config_options(pool)] ++ [{54, server_ip}]}
+  end
+
+  # §4.3.2: a NAK going through a relay must have the broadcast bit set,
+  # because the client has no usable address yet.
+  @spec nak(map(), :inet.ip4_address()) :: map()
+  def nak(request, server_ip) do
+    flags = if request.giaddr == @zero, do: request.flags, else: request.flags ||| @broadcast_flag
+    %{base(request) | flags: flags, options: [{53, @nak}, {54, server_ip}]}
+  end
+
+  @doc """
+  Where to send `reply` to `request` (§4.1): through the relay (giaddr:67) if
+  there is one; a NAK otherwise always broadcast; else unicast to a client that
+  already has an address (ciaddr:68); else broadcast, since the client cannot
+  receive unicast before it has an address (and we cannot write its ARP entry).
+  """
+  @spec destination(map(), map()) :: {:inet.ip4_address(), :inet.port_number()}
+  def destination(request, reply) do
+    cond do
+      request.giaddr != @zero -> {request.giaddr, 67}
+      List.keyfind(reply.options, 53, 0) == {53, @nak} -> {@broadcast, 68}
+      request.ciaddr != @zero -> {request.ciaddr, 68}
+      true -> {@broadcast, 68}
+    end
+  end
+
+  # ── Private ────────────────────────────────────────────────────────────────
+
+  defp base(request) do
+    %{
+      op: 2,
+      htype: request.htype,
+      hlen: request.hlen,
+      hops: 0,
+      xid: request.xid,
+      secs: 0,
+      flags: request.flags,
+      ciaddr: @zero,
+      yiaddr: @zero,
+      siaddr: @zero,
+      giaddr: request.giaddr,
+      chaddr: request.chaddr,
+      sname: "",
+      file: "",
+      options: []
+    }
+  end
+
+  defp lease_options(pool, server_ip),
+    do: config_options(pool) ++ [{51, pool.lease_duration_seconds}, {54, server_ip}]
+
+  defp config_options(pool), do: [{1, pool.subnet_mask}, {3, [pool.gateway]}, {6, pool.dns_servers}]
+end

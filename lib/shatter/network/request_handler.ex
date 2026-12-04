@@ -1,16 +1,30 @@
 defmodule Shatter.Network.RequestHandler do
-  @moduledoc false
+  @moduledoc """
+  One process per client message that needs work, started by the listener.
+
+    * DHCPDISCOVER starts an *exchange*: the handler registers under `key/1`,
+      sends an OFFER and waits for the client's REQUEST (SELECTING).
+    * Every other message (a REQUEST with no exchange waiting for it, DECLINE,
+      RELEASE, INFORM) is handled *one-shot*: answered from the store, then the
+      process stops. One-shot handlers do not register.
+
+  Lease decisions are made by `Shatter.Allocator`, each in one transaction.
+  """
 
   use GenServer, restart: :temporary
 
-  import Bitwise, only: [|||: 2]
-
   require Logger
 
-  alias Shatter.{DHCP.Packet, Lease}
+  alias Shatter.{Allocator, DHCP.Packet, DHCP.Reply, Store}
 
   @default_timeout 30_000
-  @broadcast_flag 0x8000
+  @zero {0, 0, 0, 0}
+
+  @discover 1
+  @request 3
+  @decline 4
+  @release 7
+  @inform 8
 
   def start_link(opts) do
     GenServer.start_link(__MODULE__, opts)
@@ -25,66 +39,78 @@ defmodule Shatter.Network.RequestHandler do
 
   @impl true
   def init(opts) do
-    socket = Keyword.fetch!(opts, :socket)
-    client = Keyword.fetch!(opts, :client)
     packet = Keyword.fetch!(opts, :packet)
     handler_registry = Keyword.get(opts, :handler_registry, Shatter.Network.HandlerRegistry)
-    timeout = Keyword.get(opts, :timeout, Application.get_env(:shatter, :dhcp_handler_timeout, @default_timeout))
-    server_ip = Keyword.get(opts, :server_ip, {0, 0, 0, 0})
 
-    case Registry.register(handler_registry, key(packet), :handler) do
-      {:ok, _} ->
-        {:ok,
-         %{socket: socket, client: client, packet: packet, lease: nil, pool: nil, offer: nil, timeout: timeout, server_ip: server_ip},
-         {:continue, :send_offer}}
+    state = %{
+      socket: Keyword.fetch!(opts, :socket),
+      client: Keyword.fetch!(opts, :client),
+      packet: packet,
+      lease: nil,
+      pool: nil,
+      offer: nil,
+      timeout: Keyword.get(opts, :timeout, Application.get_env(:shatter, :dhcp_handler_timeout, @default_timeout)),
+      server_ip: Keyword.get(opts, :server_ip, @zero)
+    }
 
-      {:error, {:already_registered, _}} ->
+    cond do
+      message_type(packet) != @discover ->
+        {:ok, state, {:continue, :one_shot}}
+
+      match?({:ok, _}, Registry.register(handler_registry, key(packet), :handler)) ->
+        {:ok, state, {:continue, :send_offer}}
+
+      true ->
         {:stop, :normal}
     end
   end
 
   @impl true
   def handle_continue(:send_offer, state) do
-    with {:ok, pool} <- Shatter.Store.find_pool_for_giaddr(state.packet.giaddr),
-         {:ok, lease} <- Shatter.Allocator.allocate(trim_chaddr(state.packet), pool) do
-      offer = state.packet |> build_offer(lease, pool, state.server_ip) |> Packet.serialize()
-      reply(state, offer)
+    discover = state.packet
+
+    with {:ok, pool} <- Store.find_pool_for_giaddr(discover.giaddr),
+         {:ok, lease} <- Allocator.allocate(trim_chaddr(discover), pool, [{:requested_ip, ip_option(discover, 50)} | client_opts(discover)]) do
+      offer = Reply.offer(discover, lease, pool, state.server_ip)
+      send_reply(state, discover, offer)
       {:noreply, %{state | lease: lease, pool: pool, offer: offer}, state.timeout}
     else
       {:error, :no_pool} ->
         {:stop, :normal, state}
 
       {:error, reason} ->
-        Logger.warning("DHCP handler: no offer for xid #{state.packet.xid}: #{inspect(reason)}")
+        Logger.warning("DHCP handler: no offer for xid #{discover.xid}: #{inspect(reason)}")
         {:stop, :normal, state}
     end
+  end
+
+  def handle_continue(:one_shot, state) do
+    handle_message(message_type(state.packet), state.packet, state)
+    {:stop, :normal, state}
   end
 
   # A retransmitted DISCOVER means the client never saw our OFFER: send it again.
   @impl true
-  def handle_cast({:discover, _packet}, state) do
-    reply(state, state.offer)
+  def handle_cast({:discover, discover}, state) do
+    send_reply(state, discover, state.offer)
     {:noreply, state, state.timeout}
   end
 
+  # SELECTING: the REQUEST that answers our OFFER.
   def handle_cast({:request, request}, state) do
     cond do
       not addressed_to_us?(request, state.server_ip) ->
         # The client accepted another server's offer.
-        {:stop, :normal, state}
+        :ok
 
       requested_ip(request) != state.lease.ip ->
-        nak = state.packet |> build_nak(state.server_ip) |> Packet.serialize()
-        reply(state, nak)
-        {:stop, :normal, state}
+        send_reply(state, request, Reply.nak(request, state.server_ip))
 
       true ->
-        bound = bind(state.lease, state.pool)
-        :ok = Shatter.Store.update_lease(bound)
-        ack = state.packet |> build_ack(bound, state.pool, state.server_ip) |> Packet.serialize()
-        reply(state, ack)
-        {:stop, :normal, state}
+        grant(state, request, state.pool, Allocator.bind(trim_chaddr(request), state.lease.ip, state.pool, client_opts(request)))
     end
+
+    {:stop, :normal, state}
   end
 
   @impl true
@@ -92,107 +118,147 @@ defmodule Shatter.Network.RequestHandler do
     {:stop, :normal, state}
   end
 
-  # ── Private ────────────────────────────────────────────────────────────────
+  # ── One-shot messages ──────────────────────────────────────────────────────
 
-  # A client that DISCOVERs again while its lease is still bound (reboot, failed
-  # renewal) is offered that same lease, so :bound is accepted as well as :offered.
-  # Either way the lease runs from the ACK: option 51 promised the client a full
-  # lease_duration_seconds from now, so expires_at must not end sooner.
-  defp bind(%Lease{state: :bound} = lease, pool), do: start_clock(lease, pool)
+  # A REQUEST with no exchange waiting for it. RFC 2131 §4.3.2 tells the client
+  # states apart by option 54 (server id), option 50 (requested IP) and ciaddr.
+  defp handle_message(@request, request, state) do
+    server_id = ip_option(request, 54)
+    requested = ip_option(request, 50)
 
-  defp bind(%Lease{} = lease, pool) do
-    {:ok, bound} = Lease.transition(lease, :bound)
-    start_clock(bound, pool)
-  end
+    cond do
+      # SELECTING, but the client chose another server.
+      server_id != nil and server_id != state.server_ip ->
+        :ok
 
-  defp start_clock(lease, pool),
-    do: %{lease | expires_at: DateTime.add(DateTime.utc_now(), pool.lease_duration_seconds, :second)}
+      # SELECTING after our exchange ended (timed out), or INIT-REBOOT: the
+      # client asks for `requested` on the network giaddr identifies.
+      requested != nil and (server_id != nil or request.ciaddr == @zero) ->
+        confirm(state, request, requested)
 
-  defp addressed_to_us?(request, server_ip) do
-    case List.keyfind(request.options, 54, 0) do
-      {54, ^server_ip} -> true
-      {54, _other} -> false
-      nil -> true
+      # RENEWING (unicast) or REBINDING (broadcast): extend the lease on ciaddr.
+      request.ciaddr != @zero ->
+        renew(state, request)
+
+      true ->
+        :ok
     end
   end
 
-  defp requested_ip(request) do
-    case List.keyfind(request.options, 50, 0) do
-      {50, ip} -> ip
-      nil -> request.yiaddr
+  # §4.3.3: the client found the address in use; it is held as :declined so it
+  # is not offered again for a lease duration (see Shatter.Allocator).
+  defp handle_message(@decline, decline, state) do
+    mac = trim_chaddr(decline)
+
+    with true <- ip_option(decline, 54) in [nil, state.server_ip],
+         ip when ip != nil <- ip_option(decline, 50),
+         {:ok, pool} <- Store.find_pool_for_ip(ip),
+         {:ok, _} <- Allocator.decline(mac, ip, pool) do
+      Logger.warning("DHCP: #{format_mac(mac)} declined #{:inet.ntoa(ip)} (in use on the network); withheld for #{pool.lease_duration_seconds} s")
     end
   end
 
-  defp reply(state, data) do
-    {client_ip, client_port} = state.client
-    send_packet(state.socket, client_ip, client_port, state.packet.giaddr, data)
+  # §4.3.4: the client gives its address back; no reply.
+  defp handle_message(@release, release, state) do
+    if ip_option(release, 54) == state.server_ip, do: Allocator.release(trim_chaddr(release), release.ciaddr)
   end
 
-  defp send_packet(socket, {127, _, _, _} = client_ip, client_port, _giaddr, data),
-    do: :gen_udp.send(socket, client_ip, client_port, data)
+  # §4.3.5: the client has an address already and wants configuration only.
+  defp handle_message(@inform, inform, state) do
+    with {:ok, pool} <- inform_pool(inform) do
+      send_reply(state, inform, Reply.inform_ack(inform, pool, state.server_ip))
+    end
+  end
 
-  defp send_packet(socket, _client_ip, _client_port, {0, 0, 0, 0}, data),
-    do: :gen_udp.send(socket, {255, 255, 255, 255}, 68, data)
+  defp handle_message(_type, _packet, _state), do: :ok
 
-  defp send_packet(socket, _client_ip, _client_port, giaddr, data),
-    do: :gen_udp.send(socket, giaddr, 67, data)
+  # INIT-REBOOT (§4.3.2): NAK an address that is wrong for the client's network
+  # or held by someone else; stay silent if we have no record of the client.
+  defp confirm(state, request, ip) do
+    with {:ok, pool} <- Store.find_pool_for_giaddr(request.giaddr) do
+      if Shatter.Pool.contains?(pool, ip) do
+        grant(state, request, pool, Allocator.renew(trim_chaddr(request), ip, pool, client_opts(request)))
+      else
+        send_reply(state, request, Reply.nak(request, state.server_ip))
+      end
+    end
+  end
+
+  # The pool is found from the address, not giaddr: a RENEWING client behind a
+  # relay unicasts straight to us with giaddr 0.
+  defp renew(state, request) do
+    with {:ok, pool} <- Store.find_pool_for_ip(request.ciaddr) do
+      grant(state, request, pool, Allocator.renew(trim_chaddr(request), request.ciaddr, pool, client_opts(request)))
+    end
+  end
+
+  # ACK what the allocator granted, NAK an address held for someone else, and
+  # stay silent when we have no record of the client.
+  defp grant(state, request, pool, {:ok, lease}), do: send_reply(state, request, Reply.ack(request, lease, pool, state.server_ip))
+
+  defp grant(state, request, _pool, {:error, :taken}), do: send_reply(state, request, Reply.nak(request, state.server_ip))
+
+  defp grant(_state, _request, _pool, {:error, :not_found}), do: :ok
+
+  defp grant(_state, request, _pool, {:error, reason}),
+    do: Logger.warning("DHCP handler: REQUEST for xid #{request.xid} failed: #{inspect(reason)}")
+
+  defp inform_pool(%{giaddr: @zero, ciaddr: ciaddr}) do
+    # A client on our own segment with an address outside every pool still
+    # gets the local network's configuration.
+    with {:error, :no_pool} <- Store.find_pool_for_ip(ciaddr), do: Store.find_pool_for_giaddr(@zero)
+  end
+
+  defp inform_pool(%{giaddr: giaddr}), do: Store.find_pool_for_giaddr(giaddr)
+
+  # ── Helpers ────────────────────────────────────────────────────────────────
+
+  defp addressed_to_us?(request, server_ip), do: ip_option(request, 54) in [nil, server_ip]
+
+  defp requested_ip(request), do: ip_option(request, 50) || request.yiaddr
+
+  defp message_type(%{options: options}) do
+    case List.keyfind(options, 53, 0) do
+      {53, type} -> type
+      nil -> nil
+    end
+  end
+
+  # Options 50 and 54 decode to a tuple only when they are 4 bytes long.
+  defp ip_option(packet, code) do
+    case List.keyfind(packet.options, code, 0) do
+      {^code, {_, _, _, _} = ip} -> ip
+      _ -> nil
+    end
+  end
+
+  defp client_opts(packet) do
+    [hostname: binary_option(packet, 12), client_id: binary_option(packet, 61)]
+  end
+
+  defp binary_option(packet, code) do
+    case List.keyfind(packet.options, code, 0) do
+      {^code, value} when is_binary(value) and value != "" -> value
+      _ -> nil
+    end
+  end
+
+  defp send_reply(state, request, reply) do
+    data = Packet.serialize(reply)
+
+    case state.client do
+      # Loopback clients (the test suite) get the reply where they sent from.
+      {{127, _, _, _} = ip, port} ->
+        :gen_udp.send(state.socket, ip, port, data)
+
+      _ ->
+        {ip, port} = Reply.destination(request, reply)
+        :gen_udp.send(state.socket, ip, port, data)
+    end
+  end
 
   # `hlen` comes off the wire; clamp it so a bogus value can't raise.
   defp trim_chaddr(%{chaddr: chaddr, hlen: hlen}), do: binary_part(chaddr, 0, min(hlen, byte_size(chaddr)))
 
-  defp build_offer(discover, lease, pool, server_ip) do
-    %{
-      op: 2,
-      htype: discover.htype,
-      hlen: discover.hlen,
-      hops: 0,
-      xid: discover.xid,
-      secs: 0,
-      flags: discover.flags,
-      ciaddr: {0, 0, 0, 0},
-      yiaddr: lease.ip,
-      siaddr: {0, 0, 0, 0},
-      giaddr: discover.giaddr,
-      chaddr: discover.chaddr,
-      sname: "",
-      file: "",
-      options: [
-        {53, 2},
-        {1, pool.subnet_mask},
-        {3, [pool.gateway]},
-        {6, pool.dns_servers},
-        {51, pool.lease_duration_seconds},
-        {54, server_ip}
-      ]
-    }
-  end
-
-  defp build_ack(discover, lease, pool, server_ip) do
-    offer = build_offer(discover, lease, pool, server_ip)
-    %{offer | options: List.keyreplace(offer.options, 53, 0, {53, 5})}
-  end
-
-  # RFC 2131 §4.3.2: a NAK going through a relay must have the broadcast bit
-  # set, because the client has no usable address yet.
-  defp build_nak(discover, server_ip) do
-    flags = if discover.giaddr == {0, 0, 0, 0}, do: discover.flags, else: discover.flags ||| @broadcast_flag
-
-    %{
-      op: 2,
-      htype: discover.htype,
-      hlen: discover.hlen,
-      hops: 0,
-      xid: discover.xid,
-      secs: 0,
-      flags: flags,
-      ciaddr: {0, 0, 0, 0},
-      yiaddr: {0, 0, 0, 0},
-      siaddr: {0, 0, 0, 0},
-      giaddr: discover.giaddr,
-      chaddr: discover.chaddr,
-      sname: "",
-      file: "",
-      options: [{53, 6}, {54, server_ip}]
-    }
-  end
+  defp format_mac(mac), do: Enum.map_join(:binary.bin_to_list(mac), ":", &Base.encode16(<<&1>>, case: :lower))
 end
