@@ -189,6 +189,25 @@ defmodule Shatter.Store do
     end
   end
 
+  @doc """
+  The pool whose range contains `ip` (lowest id if ranges overlap). Used for a
+  client that already has an address: a RENEWING client unicasts straight to
+  the server with giaddr 0 even when it lives behind a relay.
+  """
+  @spec find_pool_for_ip(:inet.ip4_address()) :: {:ok, Pool.t()} | {:error, :no_pool | term()}
+  def find_pool_for_ip(ip) do
+    case list_pools() do
+      {:ok, pools} ->
+        case Enum.filter(pools, &Pool.contains?(&1, ip)) do
+          [] -> {:error, :no_pool}
+          matches -> {:ok, Enum.min_by(matches, & &1.id)}
+        end
+
+      err ->
+        err
+    end
+  end
+
   # ── Helpers ────────────────────────────────────────────────────────────────
 
   defp txn(fun) do

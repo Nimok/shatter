@@ -8,7 +8,7 @@
 # Clients:
 #   1. busybox udhcpc      a real client: one full DISCOVER/OFFER/REQUEST/ACK
 #   2. nmap                broadcast-dhcp-discover, a second independent parser
-#   3. busybox udhcpc      70 s against 30 s leases: renew, rebind, expiry, re-lease
+#   3. busybox udhcpc      70 s against 30 s leases: keeps one lease by renewing it
 #   4. e2e/probe.py        hand-written client: wire format + edge cases
 # Then the server log is checked for crashes.
 #
@@ -107,15 +107,20 @@ elif [ "$obtained" -ge 2 ]; then
 else
   bad "udhcpc obtained only $obtained lease(s) in 70 s"
 fi
+renewed=$(echo "$out" | grep -c "^udhcpc-hook: renew")
 if echo "$out" | grep -q "lease lost"; then
-  known "udhcpc renewals are not answered, so its lease lapses every 30 s (issue #7)"
+  bad "udhcpc lost its lease: its renewals were not answered"
+elif [ "$renewed" -ge 2 ]; then
+  ok "udhcpc renewed its lease $renewed times in 70 s and never lost it"
 else
-  ok "udhcpc renewed its lease without losing it"
+  bad "udhcpc renewed its lease only $renewed time(s) in 70 s"
 fi
 
 # ── 4. probe.py ──────────────────────────────────────────────────────────────
 echo; echo "== 4. e2e/probe.py: wire format and edge cases"
-out=$($D run --rm --network "$NET" --ip 10.77.0.3 -e ME=10.77.0.3 -v "$E2E":/e2e:ro "$PYTHON" \
+# The probe sits on the local pool's last address so it can lease its own IP
+# and receive the server's unicast replies to ciaddr (see ME in probe.py).
+out=$($D run --rm --network "$NET" --ip 10.77.0.119 -e ME=10.77.0.119 -v "$E2E":/e2e:ro "$PYTHON" \
   python -I /e2e/probe.py 2>&1)
 status=$?
 echo "$out" | sed 's/^/   /'
