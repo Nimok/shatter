@@ -16,6 +16,11 @@ defmodule Shatter.Pool do
     Enum.map(start_int..stop_int, &int_to_ip/1)
   end
 
+  @spec contains?(t(), ip()) :: boolean()
+  def contains?(%__MODULE__{range_start: start, range_end: stop}, ip) do
+    ip_to_int(ip) in ip_to_int(start)..ip_to_int(stop)
+  end
+
   defp ip_to_int({a, b, c, d}), do: a * 16_777_216 + b * 65_536 + c * 256 + d
 
   defp int_to_ip(n) do
