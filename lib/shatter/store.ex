@@ -11,39 +11,273 @@ defmodule Shatter.Store do
 
   # ── Lifecycle ──────────────────────────────────────────────────────────────
 
+  @tables [:leases, :pools]
+
+  @lease_attrs [:ip, :mac, :expires_at, :state, :hostname, :client_id, :requested_options, :granted_by_node]
+  @pool_attrs [:id, :range_start, :range_end, :subnet_mask, :gateway, :dns_servers, :lease_duration_seconds, :local]
+  @old_pool_attrs [:id, :range_start, :range_end, :subnet_mask, :gateway, :dns_servers, :lease_duration_seconds]
+
+  @default_formation_window_ms 5_000
+  @default_force_load_after_ms 30_000
+
   def start_link(opts), do: GenServer.start_link(__MODULE__, :ok, opts)
 
-  @impl true
-  def init(:ok) do
-    configured = Application.get_env(:shatter, __MODULE__, []) |> Keyword.get(:table_type, :disc_copies)
-    table_type = if configured != :ram_copies and node() == :nonode@nohost, do: :ram_copies, else: configured
-    :ok = ensure_schema(table_type)
-    :ok = ensure_tables(table_type)
-    {:ok, %{}}
-  end
+  @doc """
+  Tells the store that `node` connected (called by `Shatter.Cluster.NodeMonitor`).
+  The store re-applies the tables' majority setting if an earlier attempt could
+  not reach every replica, and reports a peer that runs a separate Shatter
+  cluster, which cannot be merged with this one.
+  """
+  @spec peer_up(node()) :: :ok
+  def peer_up(node), do: GenServer.cast(__MODULE__, {:peer_up, node})
 
-  defp ensure_schema(:ram_copies), do: :ok
+  @doc """
+  This node's part in cluster formation, as seen by a peer through `:erpc`
+  (see `Shatter.Cluster.Formation`):
 
-  defp ensure_schema(_) do
-    case :mnesia.create_schema([node()]) do
-      :ok -> :ok
-      {:error, {_, {:already_exists, _}}} -> :ok
+    * `:ready` — the Shatter tables are loaded on this node; a new node can join through it.
+    * `:loading` — the schema has the tables but they are not loaded here yet,
+      or Mnesia is restarting: wait for it rather than create new tables.
+    * `:fresh` — no Shatter tables in this node's schema.
+    * `:not_shatter` — the Shatter store is not running on this node.
+  """
+  @spec local_state() :: Shatter.Cluster.Formation.peer_state() | :not_shatter
+  def local_state do
+    cond do
+      Process.whereis(__MODULE__) == nil -> :not_shatter
+      safe(fn -> :mnesia.system_info(:is_running) end, :no) != :yes -> :loading
+      not has_tables?() -> :fresh
+      Enum.all?(@tables, &(safe(fn -> :mnesia.table_info(&1, :where_to_read) end, :nowhere) == node())) -> :ready
+      true -> :loading
     end
   end
 
-  defp ensure_tables(table_type) do
-    create_table(:leases, [
-      {:attributes, [:ip, :mac, :expires_at, :state, :hostname, :client_id, :requested_options, :granted_by_node]},
-      {:index, [:mac]},
-      {table_type, [node()]}
-    ])
+  @impl true
+  def init(:ok) do
+    config = Application.get_env(:shatter, __MODULE__, [])
 
-    create_table(:pools, [
-      {:attributes, [:id, :range_start, :range_end, :subnet_mask, :gateway, :dns_servers, :lease_duration_seconds, :local]},
-      {table_type, [node()]}
-    ])
+    if Node.alive?() do
+      :ok = form_cluster(Keyword.get(config, :table_type, :disc_copies), config)
+    else
+      # An unnamed node cannot be part of a cluster, and Mnesia keeps no disc
+      # copies for it: local RAM tables, no majority.
+      :ok = ensure_local_tables(:ram_copies)
+    end
 
-    case :mnesia.wait_for_tables([:leases, :pools], 5_000) do
+    {:ok, %{}}
+  end
+
+  @impl true
+  def handle_cast({:peer_up, peer}, state) do
+    if Node.alive?() and safe(fn -> :mnesia.system_info(:is_running) end, :no) == :yes do
+      ensure_majority()
+
+      if peer not in :mnesia.system_info(:db_nodes) and remote_state(peer) == :ready do
+        Logger.error(
+          "Mnesia: #{peer} runs a separate Shatter cluster with its own tables, and two clusters cannot be merged. " <>
+            "Stop it, delete its Mnesia directory and start it again to join this one.",
+          peer: peer
+        )
+      end
+    end
+
+    {:noreply, state}
+  end
+
+  @impl true
+  def handle_info(_msg, state), do: {:noreply, state}
+
+  # ── Cluster formation (named nodes) ────────────────────────────────────────
+
+  # Blocks until this node has loaded the tables: from its own disc copy or a
+  # peer's, by joining a peer that has them, or by creating them. The decision
+  # is Shatter.Cluster.Formation.plan/4; this runs it until it is done, woken
+  # up by node up/down events or a short poll.
+  defp form_cluster(table_type, config) do
+    window = Keyword.get(config, :formation_window_ms, @default_formation_window_ms)
+    deadline = System.monotonic_time(:millisecond) + window
+    :ok = :net_kernel.monitor_nodes(true)
+
+    try do
+      formation_loop(table_type, deadline, config)
+    after
+      :net_kernel.monitor_nodes(false)
+      flush_node_events()
+    end
+  end
+
+  defp formation_loop(table_type, deadline, config) do
+    local = if has_tables?(), do: :has_tables, else: :fresh
+    window_elapsed? = System.monotonic_time(:millisecond) >= deadline
+
+    case Shatter.Cluster.Formation.plan(node(), local, peer_states(), window_elapsed?) do
+      :load_local ->
+        Logger.info("Mnesia: loading the tables (this node's disc copy, or a peer's)")
+        await_tables(config)
+        migrate_table(:pools, [])
+        ensure_majority()
+        log_ready()
+
+      {:join, peers} ->
+        case join(peers, table_type, config) do
+          :ok ->
+            log_ready()
+
+          {:error, reason} ->
+            Logger.warning("Mnesia: joining #{inspect(peers)} failed, retrying: #{inspect(reason)}")
+            wait_for_node_event(1_000)
+            formation_loop(table_type, deadline, config)
+        end
+
+      :create ->
+        Logger.info("Mnesia: no Shatter peer has the tables; creating them on this node")
+        :ok = ensure_schema_copy(table_type) |> ok!("disc schema")
+        create_table(:leases, [{:attributes, @lease_attrs}, {:index, [:mac]}, {table_type, [node()]}, {:majority, true}])
+        create_table(:pools, [{:attributes, @pool_attrs}, {table_type, [node()]}, {:majority, true}])
+        await_tables(config)
+        log_ready()
+
+      :wait ->
+        wait_for_node_event(500)
+        formation_loop(table_type, deadline, config)
+    end
+  end
+
+  defp log_ready do
+    Logger.info("Mnesia: tables ready, replicas on #{inspect(Enum.sort(:mnesia.table_info(:leases, :all_nodes)))}")
+  end
+
+  # A fresh node joins: connect Mnesia to the cluster (which merges this node's
+  # empty schema into the cluster's), keep the schema on disc, then add a
+  # replica of each table on this node.
+  defp join(peers, table_type, config) do
+    Logger.info("Mnesia: joining the cluster through #{inspect(peers)}")
+
+    with {:ok, [_ | _]} <- :mnesia.change_config(:extra_db_nodes, peers),
+         :ok <- ensure_schema_copy(table_type),
+         :ok <- add_table_copies(table_type) do
+      await_tables(config)
+      ensure_majority()
+    else
+      {:ok, []} -> {:error, :no_peer_connected}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp ensure_schema_copy(:disc_copies) do
+    case :mnesia.change_table_copy_type(:schema, node(), :disc_copies) do
+      {:atomic, :ok} -> :ok
+      {:aborted, {:already_exists, :schema, _node, :disc_copies}} -> :ok
+      {:aborted, reason} -> {:error, {:schema, reason}}
+    end
+  end
+
+  defp ensure_schema_copy(_ram_copies), do: :ok
+
+  defp add_table_copies(table_type) do
+    Enum.reduce_while(@tables, :ok, fn table, :ok ->
+      case :mnesia.add_table_copy(table, node(), table_type) do
+        {:atomic, :ok} -> {:cont, :ok}
+        {:aborted, {:already_exists, ^table, _node}} -> {:cont, :ok}
+        {:aborted, reason} -> {:halt, {:error, {:add_table_copy, table, reason}}}
+      end
+    end)
+  end
+
+  defp ok!(:ok, _what), do: :ok
+  defp ok!({:error, reason}, what), do: raise("Mnesia: could not set up the #{what}: #{inspect(reason)}")
+
+  @doc """
+  Waits until both Shatter tables are loaded on this node. Mnesia loads a
+  table from an active replica on another node, or from disc if this node was
+  the last replica to go down. When no peer has loaded them within
+  `:force_load_after_ms` (config of `Shatter.Store`, default 30 s), for example
+  because the whole cluster went down at once, the local copy is loaded with
+  `:mnesia.force_load_table/1`. That only makes the data readable: writes still
+  need a majority of the replicas.
+  """
+  @spec await_tables(keyword()) :: :ok
+  def await_tables(config \\ Application.get_env(:shatter, __MODULE__, [])) do
+    force_after = Keyword.get(config, :force_load_after_ms, @default_force_load_after_ms)
+    await_tables(System.monotonic_time(:millisecond) + force_after, force_after)
+  end
+
+  defp await_tables(force_at, force_after) do
+    case :mnesia.wait_for_tables(@tables, min(5_000, max(force_after, 100))) do
+      :ok ->
+        :ok
+
+      {:timeout, missing} ->
+        if System.monotonic_time(:millisecond) >= force_at do
+          Logger.warning("Mnesia: no peer loaded #{inspect(missing)} within #{force_after} ms; loading this node's copy")
+          Enum.each(missing, &:mnesia.force_load_table/1)
+        else
+          Logger.info("Mnesia: waiting for a peer to load #{inspect(missing)}")
+        end
+
+        await_tables(force_at, force_after)
+
+      {:error, reason} ->
+        raise "Mnesia wait_for_tables failed: #{inspect(reason)}"
+    end
+  end
+
+  # Writes to a table with majority need a strict majority of its replicas, so
+  # a node cut off in a minority partition cannot allocate. Tables are created
+  # with it; this catches tables created before clustering existed. Changing it
+  # is a schema transaction that needs every replica, so it may have to wait
+  # for a later peer_up.
+  defp ensure_majority do
+    for table <- @tables, safe(fn -> :mnesia.table_info(table, :majority) end, true) != true do
+      case :mnesia.change_table_majority(table, true) do
+        {:atomic, :ok} -> Logger.info("Mnesia: majority enabled on #{inspect(table)}")
+        {:aborted, reason} -> Logger.warning("Mnesia: could not enable majority on #{inspect(table)} yet: #{inspect(reason)}")
+      end
+    end
+
+    :ok
+  end
+
+  defp has_tables? do
+    tables = safe(fn -> :mnesia.system_info(:tables) end, [])
+    Enum.all?(@tables, &(&1 in tables))
+  end
+
+  defp peer_states do
+    for peer <- Node.list(), state = remote_state(peer), state in [:ready, :loading, :fresh], do: {peer, state}
+  end
+
+  defp remote_state(peer) do
+    :erpc.call(peer, __MODULE__, :local_state, [], 2_000)
+  catch
+    _kind, _reason -> :not_shatter
+  end
+
+  defp wait_for_node_event(timeout) do
+    receive do
+      {:nodeup, _node} -> :ok
+      {:nodedown, _node} -> :ok
+    after
+      timeout -> :ok
+    end
+  end
+
+  defp flush_node_events do
+    receive do
+      {:nodeup, _node} -> flush_node_events()
+      {:nodedown, _node} -> flush_node_events()
+    after
+      0 -> :ok
+    end
+  end
+
+  # ── Local tables (unnamed nodes) ───────────────────────────────────────────
+
+  defp ensure_local_tables(table_type) do
+    create_table(:leases, [{:attributes, @lease_attrs}, {:index, [:mac]}, {table_type, [node()]}])
+    create_table(:pools, [{:attributes, @pool_attrs}, {table_type, [node()]}])
+
+    case :mnesia.wait_for_tables(@tables, 5_000) do
       :ok -> :ok
       {:timeout, tables} -> raise "Mnesia tables timed out waiting: #{inspect(tables)}"
       {:error, reason} -> raise "Mnesia wait_for_tables failed: #{inspect(reason)}"
@@ -58,16 +292,13 @@ defmodule Shatter.Store do
     end
   end
 
-  @old_pool_attrs [:id, :range_start, :range_end, :subnet_mask, :gateway, :dns_servers, :lease_duration_seconds]
-  @new_pool_attrs [:id, :range_start, :range_end, :subnet_mask, :gateway, :dns_servers, :lease_duration_seconds, :local]
-
   defp migrate_table(:pools, _opts) do
     case :mnesia.table_info(:pools, :attributes) do
       @old_pool_attrs ->
         case :mnesia.transform_table(
                :pools,
                fn {_, id, rs, re, sm, gw, dns, dur} -> {:pools, id, rs, re, sm, gw, dns, dur, true} end,
-               @new_pool_attrs
+               @pool_attrs
              ) do
           {:atomic, :ok} -> :ok
           {:aborted, reason} -> raise "pools table migration failed: #{inspect(reason)}"
@@ -88,19 +319,22 @@ defmodule Shatter.Store do
   Every transaction in Shatter (here and in `Shatter.Allocator`) goes through
   this function, so quorum loss is detected in one place: when Mnesia aborts
   with `{:no_majority, table}` (a table with `majority` set whose replicas this
-  node cannot reach a majority of), it logs a warning and emits
-  `[:shatter, :partition, :quorum_lost]` before returning the error.
+  node cannot reach a majority of), it logs a warning, emits
+  `[:shatter, :partition, :quorum_lost]` and returns `{:error, :no_majority}`.
+
+  Mnesia checks majority when a transaction takes a write lock, so reads still
+  succeed on a node in a minority partition; any write is refused.
   """
-  @spec transaction((-> result)) :: {:ok, result} | {:error, term()} when result: term()
+  @spec transaction((-> result)) :: {:ok, result} | {:error, :no_majority} | {:error, term()} when result: term()
   def transaction(fun) do
     case :mnesia.transaction(fun) do
       {:atomic, result} ->
         {:ok, result}
 
-      {:aborted, {:no_majority, table} = reason} ->
+      {:aborted, {:no_majority, table}} ->
         Logger.warning("Mnesia: quorum lost, no majority for table #{inspect(table)}; transaction aborted")
         Shatter.Telemetry.quorum_lost()
-        {:error, reason}
+        {:error, :no_majority}
 
       {:aborted, reason} ->
         {:error, reason}
@@ -294,7 +528,7 @@ defmodule Shatter.Store do
         pool_count = count_pools()
 
         status =
-          if Enum.any?([lease_count, pool_count], &match?({:error, {:no_majority, _}}, &1)),
+          if Enum.any?([lease_count, pool_count], &match?({:error, :no_majority}, &1)),
             do: :no_majority,
             else: status
 

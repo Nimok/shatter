@@ -7,10 +7,17 @@ defmodule Shatter.MixProject do
       version: "0.1.0",
       elixir: "~> 1.19",
       start_permanent: Mix.env() == :prod,
+      elixirc_paths: elixirc_paths(Mix.env()),
       deps: deps(),
-      config_path: "config/config.exs"
+      config_path: "config/config.exs",
+      releases: [shatter: [include_executables_for: [:unix]]]
     ]
   end
+
+  # test/support holds helpers that run on peer nodes in the cluster tests,
+  # so they must be compiled to .beam files on disk.
+  defp elixirc_paths(:test), do: ["lib", "test/support"]
+  defp elixirc_paths(_), do: ["lib"]
 
   # Run "mix help compile.app" to learn about applications.
   def application do

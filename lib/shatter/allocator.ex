@@ -18,6 +18,14 @@ defmodule Shatter.Allocator do
   `:granted`, `:released`, `:declined`), and an error from `allocate/3`,
   `bind/4` or `renew/4` emits `:allocation_failed`. Transactions run through
   `Shatter.Store.transaction/1`, which reports quorum loss.
+
+  ## Partitions
+
+  Every call that hands out an address takes a write lock, and both tables
+  have `majority: true`, so on a node that cannot reach a majority of the
+  replicas each of them returns `{:error, :no_majority}`: the DHCP exchange is
+  dropped (no OFFER, no ACK) and the client retries, reaching a node on the
+  majority side.
   """
 
   alias Shatter.{Lease, Pool, Store, Telemetry}
@@ -39,6 +47,10 @@ defmodule Shatter.Allocator do
 
       case find_active_lease(mac, pool, now) do
         {:ok, lease} ->
+          # Nothing to write, but take the write lock anyway: Mnesia checks
+          # majority on write locks, so a node in a minority partition offers
+          # nothing at all, not even a client's existing lease.
+          :mnesia.lock({:record, :leases, lease.ip}, :write)
           lease
 
         :error ->

@@ -1,0 +1,153 @@
+defmodule Shatter.Cluster.ClusterTest do
+  @moduledoc """
+  Multi-node tests: real Shatter nodes started with `:peer` (see
+  `Shatter.Test.Peer`), each with its own Mnesia directory and disc copies.
+  A partition is simulated by giving the cut-off nodes a cookie the others do
+  not accept and dropping their connections; healing restores the cookie and
+  reconnects. `e2e/cluster.sh` covers the same ground over real Docker
+  networks. Exclude these tests with `mix test --exclude cluster`.
+  """
+
+  use ExUnit.Case, async: false
+
+  alias Shatter.Test.{OnPeer, Peer}
+
+  import Shatter.Test.Peer, only: [call: 4, eventually: 1]
+
+  @moduletag :cluster
+  @moduletag timeout: 180_000
+
+  setup do
+    prefix = "shatter#{System.unique_integer([:positive])}"
+    base = Path.join(System.tmp_dir!(), prefix)
+    File.mkdir_p!(base)
+    on_exit(fn -> File.rm_rf!(base) end)
+    %{prefix: prefix, base: base}
+  end
+
+  # Starts the peers, connects them, then starts Shatter on all of them at once.
+  defp start_cluster(ctx, names) do
+    peers = Enum.map(names, &Peer.start(ctx.prefix, &1, ctx.base))
+    on_exit(fn -> Enum.each(peers, &Peer.stop/1) end)
+    for peer <- peers, do: call(peer, OnPeer, :connect, [Enum.map(peers, & &1.node)])
+
+    peers
+    |> Enum.map(&Task.async(fn -> Peer.start_app(&1) end))
+    |> Task.await_many(60_000)
+
+    peers
+  end
+
+  defp status(peer), do: call(peer, Shatter.Store, :mnesia_status, [])
+  defp sorted_nodes(peers), do: peers |> Enum.map(& &1.node) |> Enum.sort()
+
+  test "three nodes started together form one cluster with disc copies and majority on every node", ctx do
+    [n1, n2, n3] = peers = start_cluster(ctx, [:n1, :n2, :n3])
+    all = sorted_nodes(peers)
+
+    for peer <- peers do
+      assert call(peer, OnPeer, :table_info, [:disc_copies]) |> Map.new(fn {t, ns} -> {t, Enum.sort(ns)} end) ==
+               %{leases: all, pools: all}
+
+      assert call(peer, OnPeer, :table_info, [:majority]) == %{leases: true, pools: true}
+      assert call(peer, :mnesia, :table_info, [:schema, :storage_type]) == :disc_copies
+      assert status(peer) == :running
+    end
+
+    # A pool written on one node is read on the others, and so is a lease.
+    assert call(n1, OnPeer, :insert_pool, []) == :ok
+    assert {:ok, %{ip: ip}} = call(n2, OnPeer, :allocate, ["mac-a"])
+    assert {:ok, %{ip: ^ip, granted_by_node: granted}} = call(n3, OnPeer, :allocate, ["mac-a"])
+    assert granted == n2.node
+    assert {:ok, [%{id: :cluster_test_pool}]} = call(n3, Shatter.Store, :list_pools, [])
+    assert call(n1, OnPeer, :lease_macs, []) == ["mac-a"]
+  end
+
+  test "a node started later joins the existing cluster as a disc replica", ctx do
+    [n1, _n2] = start_cluster(ctx, [:n1, :n2])
+    assert call(n1, OnPeer, :insert_pool, []) == :ok
+    assert {:ok, _} = call(n1, OnPeer, :allocate, ["mac-early"])
+
+    n3 = Peer.start(ctx.prefix, :n3, ctx.base)
+    on_exit(fn -> Peer.stop(n3) end)
+    call(n3, OnPeer, :connect, [[n1.node]])
+    Peer.start_app(n3)
+
+    assert n3.node in call(n1, :mnesia, :table_info, [:leases, :disc_copies])
+    assert n3.node in call(n1, :mnesia, :table_info, [:pools, :disc_copies])
+    assert call(n3, OnPeer, :lease_macs, []) == ["mac-early"]
+    assert call(n3, OnPeer, :table_info, [:majority]) == %{leases: true, pools: true}
+  end
+
+  test "a minority node cannot allocate, and after the partition heals it reloads from the majority and serves again",
+       ctx do
+    [n1, n2, n3] = start_cluster(ctx, [:n1, :n2, :n3])
+    assert call(n1, OnPeer, :insert_pool, []) == :ok
+    call(n3, OnPeer, :capture_telemetry, [])
+
+    # Cut n3 off from n1 and n2.
+    call(n3, OnPeer, :partition_from, [[n1.node, n2.node]])
+    for peer <- [n1, n2], do: call(peer, OnPeer, :partition_from, [[n3.node]])
+
+    eventually(fn -> status(n3) == :no_majority end)
+    assert status(n1) == :running
+
+    # The minority refuses to hand out an address; the majority keeps serving.
+    assert call(n3, OnPeer, :allocate, ["mac-minority"]) == {:error, :no_majority}
+    assert {:ok, %{granted_by_node: granted}} = call(n1, OnPeer, :allocate, ["mac-majority"])
+    assert granted == n1.node
+    assert %{mnesia_status: :no_majority} = call(n3, Shatter.Store, :status, [])
+
+    events = call(n3, OnPeer, :telemetry_events, [])
+    assert {[:shatter, :partition, :quorum_lost], %{}} in events
+    assert {[:shatter, :lease, :allocation_failed], %{mac: "mac-minority", reason: :no_majority}} in events
+
+    # Heal: the nodes accept each other again and reconnect. Nothing else.
+    for peer <- [n1, n2], do: call(peer, OnPeer, :heal_with, [[n3.node]])
+    call(n3, OnPeer, :heal_with, [[n1.node, n2.node]])
+    call(n3, OnPeer, :connect, [[n1.node, n2.node]])
+
+    eventually(fn -> status(n3) == :running and call(n3, OnPeer, :lease_macs, []) == ["mac-majority"] end)
+    assert Enum.sort(call(n3, :mnesia, :system_info, [:running_db_nodes])) == sorted_nodes([n1, n2, n3])
+
+    assert Enum.any?(call(n3, OnPeer, :telemetry_events, []), &match?({[:shatter, :partition, :healed], %{reloaded_from: [_ | _]}}, &1))
+
+    # n3 allocates again, and the majority sees it.
+    assert {:ok, %{granted_by_node: granted}} = call(n3, OnPeer, :allocate, ["mac-after-heal"])
+    assert granted == n3.node
+    assert call(n1, OnPeer, :lease_macs, []) == ["mac-after-heal", "mac-majority"]
+  end
+
+  test "with two of three nodes down the last one stops allocating", ctx do
+    [n1, n2, n3] = start_cluster(ctx, [:n1, :n2, :n3])
+    assert call(n1, OnPeer, :insert_pool, []) == :ok
+
+    Peer.stop(n3)
+    eventually(fn -> status(n1) == :running and length(call(n1, :mnesia, :system_info, [:running_db_nodes])) == 2 end)
+    assert {:ok, _} = call(n1, OnPeer, :allocate, ["mac-two-of-three"])
+
+    Peer.stop(n2)
+    eventually(fn -> status(n1) == :no_majority end)
+    assert call(n1, OnPeer, :allocate, ["mac-one-of-three"]) == {:error, :no_majority}
+  end
+
+  test "a restarted node rejoins with its disc data and what the cluster wrote while it was down", ctx do
+    [n1, _n2, n3] = start_cluster(ctx, [:n1, :n2, :n3])
+    assert call(n1, OnPeer, :insert_pool, []) == :ok
+    assert {:ok, _} = call(n3, OnPeer, :allocate, ["mac-before"])
+
+    Peer.stop(n3)
+    eventually(fn -> length(call(n1, :mnesia, :system_info, [:running_db_nodes])) == 2 end)
+    assert {:ok, _} = call(n1, OnPeer, :allocate, ["mac-while-down"])
+
+    n3 = Peer.start(ctx.prefix, :n3, ctx.base)
+    on_exit(fn -> Peer.stop(n3) end)
+    Peer.start_app(n3)
+
+    assert call(n3, OnPeer, :lease_macs, []) == ["mac-before", "mac-while-down"]
+    assert status(n3) == :running
+    assert n3.node in call(n1, :mnesia, :system_info, [:running_db_nodes])
+    assert {:ok, _} = call(n3, OnPeer, :allocate, ["mac-after"])
+    assert call(n1, OnPeer, :lease_macs, []) == ["mac-after", "mac-before", "mac-while-down"]
+  end
+end
