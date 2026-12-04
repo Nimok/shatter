@@ -215,8 +215,11 @@ record_acks "$out"
 check "5 clients get leases from n1 and n2 during the partition" \
   pycheck "all(c['ack'] and c['ack']['server'] in ('10.78.0.11', '10.78.0.12') for c in d['clients'])" <<<"$out"
 check "n3 logs that it dropped DISCOVERs for lack of a majority" log_has n3 "no offer for xid" ": :no_majority"
-out=$(API_PATH=/pools api n3 -X POST -H 'content-type: application/json' -d "$pool")
-check "POST /pools on n3 is refused with 503" [ "${out: -3}" = 503 ]
+# A pool that conflicts with nothing, so the write itself is what the minority refuses
+# (a duplicate of $pool would get 409 from the conflict check, which only reads).
+spare='{"range_start":"10.78.0.210","range_end":"10.78.0.220","subnet_mask":"255.255.255.0","gateway":"10.78.0.1","dns_servers":["1.1.1.1"],"lease_duration_seconds":900}'
+out=$(API_PATH=/pools api n3 -X POST -H 'content-type: application/json' -d "$spare")
+check "POST /pools on n3 is refused with 503 (got ${out: -3})" [ "${out: -3}" = 503 ]
 check "GET /pools on n3 still answers (reads need no majority)" pycheck "[p['id'] for p in d] == ['$id']" <<<"$(get n3 /pools)"
 
 # ── 6. A second node dies ────────────────────────────────────────────────────
