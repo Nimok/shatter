@@ -43,7 +43,7 @@ defmodule Shatter.Telemetry do
       call that would give the client an address — `allocate/3`, `bind/4` or
       `renew/4` — returned `{:error, reason}`: `:pool_exhausted`, `:taken`,
       `:not_found` (renew of a lease this server has no record of), or a
-      Mnesia abort reason such as `{:no_majority, :leases}`.
+      Mnesia abort reason; `:no_majority` when this node is in a minority partition.
 
   ## Cluster events
 
@@ -54,6 +54,10 @@ defmodule Shatter.Telemetry do
       aborted with `{:no_majority, table}`: this node cannot reach a majority of
       the table's replicas. Detected in `Shatter.Store.transaction/1`, which
       every transaction (allocator and store) goes through.
+    * `[:shatter, :partition, :healed]` — `%{reloaded_from}`. After a partition
+      healed, this node (on the minority side) threw away its copy of the
+      tables and reloaded them from `reloaded_from` (a list of nodes on the
+      majority side); see `Shatter.Cluster.Healer`.
   """
 
   alias Shatter.Lease
@@ -72,7 +76,8 @@ defmodule Shatter.Telemetry do
       [:shatter, :lease, :allocation_failed],
       [:shatter, :cluster, :node_up],
       [:shatter, :cluster, :node_down],
-      [:shatter, :partition, :quorum_lost]
+      [:shatter, :partition, :quorum_lost],
+      [:shatter, :partition, :healed]
     ]
   end
 
@@ -102,6 +107,9 @@ defmodule Shatter.Telemetry do
 
   @spec quorum_lost() :: :ok
   def quorum_lost, do: emit([:shatter, :partition, :quorum_lost], %{})
+
+  @spec partition_healed([node()]) :: :ok
+  def partition_healed(nodes), do: emit([:shatter, :partition, :healed], %{reloaded_from: nodes})
 
   @doc ~S'Formats a hardware address as lowercase colon-separated hex: `"aa:bb:cc:dd:ee:ff"`.'
   @spec format_mac(binary()) :: String.t()

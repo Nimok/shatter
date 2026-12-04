@@ -1,6 +1,6 @@
 # Shatter
 
-A distributed DHCPv4 server written in Elixir. Uses Mnesia for replicated lease storage, libcluster for automatic node discovery, and OTP supervision trees for fault isolation. Multiple nodes share a lease database and serve DHCP requests without double-allocating IPs. Designed around Mnesia's replicated coordination model; explicit quorum-based partition handling is planned but not yet implemented.
+A distributed DHCPv4 server written in Elixir. Uses Mnesia for replicated lease storage, libcluster for automatic node discovery, and OTP supervision trees for fault isolation. Multiple nodes share a lease database and serve DHCP requests without double-allocating IPs. During a network partition it favours consistency: both tables require a Mnesia majority for writes, so only the majority side hands out addresses, and a minority node reloads the majority's data on its own once the partition heals.
 
 Built as a reference implementation for learning how BEAM primitives map to distributed systems problems.
 
@@ -10,7 +10,8 @@ Built as a reference implementation for learning how BEAM primitives map to dist
 Shatter.Application
 ├── Shatter.Cluster          — libcluster node discovery
 ├── Shatter.Cluster.NodeMonitor — logs node join/leave, emits cluster telemetry
-├── Shatter.Store            — Mnesia abstraction (leases + pools tables)
+├── Shatter.Store            — Mnesia abstraction (leases + pools tables), cluster formation
+├── Shatter.Cluster.Healer   — reloads a minority node from the majority after a partition
 ├── Shatter.NetworkSupervisor
 │   └── Shatter.Network.Listener   — UDP socket on port 67
 │       └── Shatter.Network.HandlerSupervisor
@@ -53,12 +54,62 @@ mix deps.get
 mix run --no-halt
 ```
 
-To form a cluster locally, start additional nodes with different names:
+An unnamed node like this one runs alone, with RAM-only Mnesia tables.
+
+### Configuration
+
+`config/runtime.exs` reads these environment variables (all optional) when a node starts, so several nodes can run from one checkout or release:
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `SHATTER_DHCP_PORT` | `6767` in dev, `67` otherwise | UDP port for DHCP |
+| `SHATTER_HTTP_PORT` | `4000` | HTTP API port |
+| `SHATTER_DHCP_SERVER_IP` | first non-loopback address | Server identifier (option 54); set it on a host with several interfaces |
+| `SHATTER_MNESIA_DIR` | `Mnesia.<node name>` in the working directory | Where this node keeps its disc copies |
+| `SHATTER_CLUSTER_STRATEGY` | `gossip` (`none` in tests) | Node discovery: `gossip` (libcluster multicast), `epmd` (fixed host list) or `none` |
+| `SHATTER_CLUSTER_HOSTS` | | Comma-separated node names for `epmd`, e.g. `a@127.0.0.1,b@127.0.0.1`; setting it selects `epmd` |
+| `SHATTER_GOSSIP_IF` | | Interface address for gossip multicast; `127.0.0.1` makes gossip work between nodes on one Mac |
+| `SHATTER_FORMATION_WINDOW_MS` | `5000` | How long a fresh node looks for peers before it creates the tables itself |
+
+### A local cluster
+
+Start each node with its own name and ports. Three nodes is the useful minimum: a cluster keeps allocating only while a strict majority of its nodes is reachable, so a two-node cluster stops as soon as either node is down.
 
 ```bash
-iex --name a@127.0.0.1 -S mix
-iex --name b@127.0.0.1 -S mix
+export SHATTER_CLUSTER_HOSTS=a@127.0.0.1,b@127.0.0.1,c@127.0.0.1
+ERL="-kernel prevent_overlapping_partitions false"
+
+SHATTER_HTTP_PORT=4000 SHATTER_DHCP_PORT=6767 iex --name a@127.0.0.1 --erl "$ERL" -S mix
+SHATTER_HTTP_PORT=4001 SHATTER_DHCP_PORT=6768 iex --name b@127.0.0.1 --erl "$ERL" -S mix
+SHATTER_HTTP_PORT=4002 SHATTER_DHCP_PORT=6769 iex --name c@127.0.0.1 --erl "$ERL" -S mix
 ```
+
+Instead of the host list you can use gossip (`SHATTER_GOSSIP_IF=127.0.0.1` on macOS, where multicast does not loop back by default). Each node keeps its disc copies in its own `Mnesia.<name>` directory; delete those directories to start from scratch. Then `curl -s localhost:4001/status` should list the other two nodes, and a pool `POST`ed to one node's API is listed by all of them.
+
+`prevent_overlapping_partitions false` matters when a partition heals: with the default (`true`), Erlang's `:global` disconnects healthy nodes from each other while connections come back, which splits the majority too. Shatter still recovers, but with needless reloads, and logs a warning at start-up when the flag is not set. The release sets it in `rel/vm.args.eex`.
+
+A release works the same way: `MIX_ENV=prod mix release`, then start each node with `RELEASE_DISTRIBUTION=name RELEASE_NODE=shatter@<ip> RELEASE_COOKIE=<secret>` and the variables above (see `e2e/cluster.sh`).
+
+### Clustering and partitions
+
+**Forming the cluster.** `Shatter.Store` decides how a named node gets its tables when it starts (`Shatter.Cluster.Formation`):
+
+1. A node whose Mnesia directory already has the tables (a restart) loads them: from a peer that stayed up, or from its own disc if it went down last. If no peer has them loaded after 30 s (the whole cluster went down at once), it loads its own copy anyway; writes still need a majority.
+2. A fresh node that finds a connected peer with the tables loaded joins it: it connects Mnesia to the peer (`extra_db_nodes`), keeps its schema on disc, and adds a `disc_copies` replica of `leases` and `pools`.
+3. When several fresh nodes start together, only the one with the smallest node name creates the tables, once the formation window has passed; the others join it.
+
+Both tables are `disc_copies` on every node and have `majority: true`. A node that joins later, or whose node comes back up, triggers the same logic; `Shatter.Cluster.NodeMonitor` logs every join and leave.
+
+**During a partition.** Mnesia lets a transaction take a write lock only if this node reaches a strict majority of the table's replicas. Every allocator call that hands out an address takes one, so on the minority side `Shatter.Allocator` returns `{:error, :no_majority}`, the DHCP exchange is dropped (no OFFER, no ACK: the client retries and reaches a majority node), `[:shatter, :partition, :quorum_lost]` fires, `GET /status` reports `"no_majority"`, API writes return `503`, and the lease reaper logs a warning and retries later. Reads keep working. The majority side carries on as normal.
+
+**After a partition.** Mnesia does not merge the two sides when the network comes back: it reports `{:inconsistent_database, ...}` and each side keeps its own copy. `Shatter.Cluster.Healer` resolves this without manual steps. Only the majority side could write, so its copy is complete. A node without a majority that sees a connected peer which has one (from the Mnesia event, or its check every second) sets that side as its master nodes, restarts Mnesia, reloads both tables from it, and serves again. This emits `[:shatter, :partition, :healed]`. If no side has a majority (for example, two of three nodes were cut off from each other and the third is down), the node that lost its majority more recently keeps its data (`Shatter.Cluster.Recovery`).
+
+**Limitations.**
+
+- Nodes that start fresh without seeing each other within the formation window each create their own tables, and two such clusters cannot be merged. Shatter logs an error when it meets a node from another cluster; stop that node, delete its Mnesia directory and start it again to join. Use `SHATTER_CLUSTER_HOSTS` where discovery may be slow.
+- Healing assumes a partition leaves at most one majority, which `majority: true` guarantees. When no side had a majority, the "lost it more recently" rule uses wall-clock time, so it assumes the nodes' clocks roughly agree.
+- A node that restarts while it can reach two sides that have not healed with each other yet may load either side's copy. Heal the partition before restarting nodes.
+- A node that leaves for good stays a configured replica, and counts towards the majority, until it is removed by hand (`:mnesia.del_table_copy/2` for both tables and the schema).
 
 ### Lease reaper
 
@@ -82,9 +133,10 @@ Shatter emits these [`:telemetry`](https://hexdocs.pm/telemetry) events. Every e
 | `[:shatter, :lease, :released]` | `ip, mac` | A client releases its address (DHCPRELEASE) |
 | `[:shatter, :lease, :declined]` | `ip, mac` | A client declines its address (DHCPDECLINE) |
 | `[:shatter, :lease, :expired]` | `ip, mac` | The lease reaper deletes a lease record (once per record, released ones included) |
-| `[:shatter, :lease, :allocation_failed]` | `mac, reason` | Allocating, binding or renewing fails: `:pool_exhausted`, `:taken`, `:not_found`, or a Mnesia abort reason such as `{:no_majority, :leases}` |
+| `[:shatter, :lease, :allocation_failed]` | `mac, reason` | Allocating, binding or renewing fails: `:pool_exhausted`, `:taken`, `:not_found`, `:no_majority` (this node is in a minority partition), or another Mnesia abort reason |
 | `[:shatter, :cluster, :node_up]` / `:node_down` | `node` | A node connects to / disconnects from this one |
 | `[:shatter, :partition, :quorum_lost]` | none | A Mnesia transaction aborts with `{:no_majority, table}` (a warning is logged too) |
+| `[:shatter, :partition, :healed]` | `reloaded_from` | After a partition, this minority node reloaded its tables from the majority (`reloaded_from` lists those nodes) |
 
 Log lines carry structured Logger metadata, printed by the console formatter configured in `config/config.exs`: `node` on every line, `mac` (`aa:bb:cc:dd:ee:ff`) and `ip` (once known) on every line of a DHCP exchange, and `peer` on cluster join/leave lines. At `:info` level an exchange logs `OFFER sent`, `ACK sent`, `NAK sent`, RELEASE and INFORM; DECLINE is a warning. `:debug` adds the received message, pool, xid and lease end.
 
@@ -94,7 +146,33 @@ Log lines carry structured Logger metadata, printed by the console formatter con
 mix test
 ```
 
-Integration tests run against a real single-node Mnesia instance (`:ram_copies` in test env — no disk state between runs).
+Integration tests run against a real single-node Mnesia instance (`:ram_copies` in test env — no disk state between runs). The test node itself is unnamed.
+
+The multi-node tests in `test/shatter/cluster/cluster_test.exs` (tag `:cluster`, about 15 s) start real named Shatter nodes on this machine with OTP's `:peer`, each with its own Mnesia directory and disc copies: cluster formation, a node joining later or while another is down, a partition (simulated by cookie and disconnect) with allocation refused on the minority and automatic recovery after the heal, two of three nodes down, and a restart. They need `epmd`, which the peers start themselves. Skip them with `mix test --exclude cluster`.
+
+## Cluster tests (Docker)
+
+`e2e/cluster.sh` runs the cluster over real networks: three nodes in Docker, a partition by network disconnect, a killed node, healing and a restart, with real DHCP clients.
+
+```bash
+e2e/cluster.sh            # ~5 min the first time (builds a release), then ~4 min; exits 1 on any FAIL
+KEEP=1 e2e/cluster.sh     # leave the three node containers running afterwards
+```
+
+**Setup.** The script builds a `MIX_ENV=prod` release from a copy of your working tree (uncommitted changes included) and starts it in three containers, `shatter-cluster-n1` to `n3`, named `shatter@10.78.1.11` to `.13`. Each container is on two networks: `shatter-cluster-dist` (`10.78.1.0/24`, internal) carries only Erlang distribution, and `shatter-cluster-lan` (`10.78.0.0/24`) is the DHCP segment, where every node serves DHCP on port 67 and the API on 4000. Disconnecting a node from the distribution network partitions the cluster while its DHCP and API stay reachable. The nodes find each other through `SHATTER_CLUSTER_HOSTS` (libcluster's Epmd strategy). The DHCP client is `e2e/cluster_client.py`, a hand-written client that collects the offers of every server.
+
+| Step | What it checks |
+|------|----------------|
+| Formation | All three nodes see each other and report `running`; both tables are `disc_copies` on all three with majority; exactly one node created the tables |
+| Replication | A pool `POST`ed to n1 is listed by n2 and n3 |
+| One client | It gets offers from all three servers and an ACK; the lease shows in `GET /leases` on every node |
+| Burst | 40 clients at once all get ACKs, from more than one node; no IP goes to two MACs; all nodes list the same leases |
+| Partition | n3 cut off: n3 reports `no_majority`, offers nothing, logs why and refuses API writes (`503`); n1 and n2 keep serving |
+| Second failure | n2 killed: n1 reports `no_majority` and no node offers an address |
+| Heal | n2 restarted, n3 reconnected: n3 reloads from the majority by itself, sees the leases granted during the partition, and DHCP works on all three |
+| Restart | n3 stopped, leases granted meanwhile, n3 started: it loads its disc copy and has every lease of the run |
+
+Afterwards it fails if any node log contains a crash report. Its networks, containers and volumes (`shatter-cluster-deps`, `shatter-cluster-build`, `shatter-cluster-rel`) are separate from `e2e/run.sh`'s, so the two never clash.
 
 ## Manual DHCP smoke test on macOS
 
@@ -180,7 +258,7 @@ A JSON API for managing pools and inspecting leases, served by Bandit on the `:h
 | `GET` | `/leases` | `200` | List active leases |
 | `GET` | `/status` | `200` | This node's view of the cluster, lease and pool counts, and Mnesia status |
 
-IP addresses are dotted-quad strings everywhere. Errors have a JSON body with an `error` message; unknown routes return `404 {"error": "not found"}`. If Mnesia cannot complete a transaction (for example, no quorum), the API returns `503 {"error": "storage unavailable"}`. `GET /status` is the exception: it always returns `200`.
+IP addresses are dotted-quad strings everywhere. Errors have a JSON body with an `error` message; unknown routes return `404 {"error": "not found"}`. If Mnesia cannot complete a transaction, the API returns `503 {"error": "storage unavailable"}`; a write on a node in a minority partition returns `503` with an `error` that starts with `no majority`. Reads keep working there. `GET /status` is the exception: it always returns `200`.
 
 ### Create a pool
 
@@ -302,6 +380,6 @@ A snapshot of this node's view, taken when the request arrives:
 | `pool_count` | integer or `null` | All pools |
 | `mnesia_status` | string | `running`, `stopped` or `no_majority` |
 
-`mnesia_status` is `stopped` when Mnesia is not running on this node. It is `no_majority` when a table with majority enabled does not have a strict majority of its replicas reachable from this node, so writes to it would be refused. Majority is not enabled yet; it arrives with clustering (#11).
+`mnesia_status` is `stopped` when Mnesia is not running on this node. It is `no_majority` when a table with majority enabled does not have a strict majority of its replicas reachable from this node, so writes to it would be refused (see "Clustering and partitions"). Both Shatter tables have majority enabled on a named node; an unnamed node has no majority to lose.
 
 The endpoint returns `200` whatever state the node is in, so it can be used to inspect a degraded node. A count that cannot be read (for example, because Mnesia is stopped) is `null`.

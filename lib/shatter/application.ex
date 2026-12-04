@@ -14,6 +14,7 @@ defmodule Shatter.Application do
       Shatter.Cluster,
       {Shatter.Cluster.NodeMonitor, name: Shatter.Cluster.NodeMonitor},
       {Shatter.Store, name: Shatter.Store},
+      {Shatter.Cluster.Healer, name: Shatter.Cluster.Healer},
       {Shatter.NetworkSupervisor, name: Shatter.NetworkSupervisor},
       {Shatter.LeaseSupervisor, name: Shatter.LeaseSupervisor},
       {Shatter.APISupervisor, name: Shatter.APISupervisor}

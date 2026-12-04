@@ -133,6 +133,10 @@ defmodule Shatter.API.Router do
 
   defp generate_id, do: :crypto.strong_rand_bytes(8) |> Base.encode16(case: :lower)
 
+  defp storage_error(conn, :no_majority) do
+    error(conn, 503, "no majority: this node cannot reach a majority of the cluster, so it accepts no writes")
+  end
+
   defp storage_error(conn, reason) do
     Logger.warning("API storage error: #{inspect(reason)}")
     error(conn, 503, "storage unavailable")
