@@ -97,6 +97,32 @@ mix run --no-start scripts/dhcp_smoke.exs --verbose
 
 The `--no-start` flag is intentional: it loads the project modules for the client script without starting a second Shatter application that would collide with the server already listening on UDP `6767`.
 
+## DHCP compliance tests (Docker)
+
+`e2e/run.sh` checks the server against real, independent DHCP clients over a real network. It complements `mix test`. The ExUnit tests build their client packets with Shatter's own `DHCP.Packet`, so a bug in that module's encoding or decoding would affect both sides and go unnoticed. These clients have their own implementations.
+
+```bash
+e2e/run.sh            # ~3 min the first time, then ~2.5 min; exits 1 on any FAIL
+KEEP=1 e2e/run.sh     # leave the server container running afterwards to inspect it
+```
+
+**Setup.** The script creates the Docker network `10.77.0.0/24`. It then starts Shatter in an `elixir` container on UDP port 67, built from a copy of your working tree with uncommitted changes included. Finally it seeds the pools from `e2e/seed.exs`, which uses 30 s leases. Every client runs on the same Docker network, where broadcasts work.
+
+| Client | What it checks |
+|--------|----------------|
+| busybox `udhcpc` | A full DISCOVER/OFFER/REQUEST/ACK cycle, and the mask, router, DNS, lease time and server ID it receives |
+| nmap `broadcast-dhcp-discover` | That a second, independent parser decodes the OFFER |
+| busybox `udhcpc`, 70 s | Renewal, rebinding, expiry and getting a new lease across several lease periods |
+| `e2e/probe.py` | Wire format and edge cases, using a client with its own encoder and strict parser: resent DISCOVERs, shared `xid`s, re-DISCOVER while bound, another server's ID, NAK, malformed packets, relay (`giaddr`) and a client moving subnet. It also fills the pool, then checks expiry and that an ACK restarts the lease clock. It runs last because it leaves the pool full |
+
+Afterwards the runner fails if the server log contains any crash report.
+
+**Output.** Each line starts with `PASS`, `FAIL`, `GAP` or `NOTE`. A `GAP` is a known missing feature tied to an issue, such as renewal (#7); it doesn't fail the run. Once the feature lands, turn that `GAP` into a hard check.
+
+**Adding a check.** Add a scenario function to `e2e/probe.py` and include it in the list at the bottom of the file. If it needs different pools, change `e2e/seed.exs` and the constants at the top of `probe.py` together.
+
+**Requirements and cleanup.** You need Docker. Compiled dependencies are cached in the Docker volumes `shatter-e2e-deps` and `shatter-e2e-build`; run `docker volume rm` on them to force a clean build.
+
 ## HTTP API
 
 > **Not yet implemented.** `Shatter.APISupervisor` and `Shatter.API.Router` are part of the supervision tree but the router currently returns 404 for all paths. The planned endpoints are:

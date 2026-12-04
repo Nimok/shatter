@@ -1,3 +1,7 @@
+## Verifying DHCP behaviour
+
+After changing anything on the DHCP path (`lib/shatter/dhcp`, `lib/shatter/network`, `Allocator`, `Store`, `Lease`, `Pool`), run `e2e/run.sh` in addition to `mix test` (Docker required, ~3 min; see README "DHCP compliance tests"). It drives the server with real, independent DHCP clients; a `GAP` line is a known missing feature, a `FAIL` is a regression.
+
 ## Agent skills
 
 ### Issue tracker
