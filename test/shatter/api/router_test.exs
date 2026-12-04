@@ -18,6 +18,9 @@ defmodule Shatter.API.RouterTest do
     "lease_duration_seconds" => 3600
   }
 
+  # Same subnet as @valid, no overlap.
+  @other_range Map.merge(@valid, %{"range_start" => "10.0.0.120", "range_end" => "10.0.0.130"})
+
   setup do
     {:atomic, :ok} = :mnesia.clear_table(:leases)
     {:atomic, :ok} = :mnesia.clear_table(:pools)
@@ -77,7 +80,7 @@ defmodule Shatter.API.RouterTest do
 
     test "generates distinct ids for each pool" do
       a = post_json("/pools", @valid) |> assert_json(201)
-      b = post_json("/pools", @valid) |> assert_json(201)
+      b = post_json("/pools", @other_range) |> assert_json(201)
       refute a["id"] == b["id"]
     end
 
@@ -173,6 +176,57 @@ defmodule Shatter.API.RouterTest do
       assert_invalid(Map.put(@valid, "dns_servers", ["1.1.1.1", "nope"]), %{
         "dns_servers" => "must contain only IPv4 address strings"
       })
+    end
+
+    test "422 for a lease time that does not fit DHCP option 51 (32 bits)" do
+      assert_invalid(Map.put(@valid, "lease_duration_seconds", 4_294_967_296), %{
+        "lease_duration_seconds" => "must be at most 4294967295 (DHCP option 51 is 32 bits)"
+      })
+
+      assert post_json("/pools", Map.put(@valid, "lease_duration_seconds", 4_294_967_295)).status == 201
+    end
+
+    test "422 for more than 8 DNS servers" do
+      nine = for i <- 1..9, do: "1.1.1.#{i}"
+      assert_invalid(Map.put(@valid, "dns_servers", nine), %{"dns_servers" => "must list at most 8 servers"})
+    end
+
+    test "422 for a range that includes the subnet's network or broadcast address" do
+      assert_invalid(Map.merge(@valid, %{"range_start" => "10.0.0.0", "range_end" => "10.0.0.20", "gateway" => "10.0.0.254"}), %{
+        "range_start" => "range must not include the subnet's network address"
+      })
+
+      assert_invalid(Map.merge(@valid, %{"range_start" => "10.0.0.200", "range_end" => "10.0.0.255"}), %{
+        "range_end" => "range must not include the subnet's broadcast address"
+      })
+    end
+
+    test "422 for a range that includes the gateway" do
+      assert_invalid(Map.merge(@valid, %{"range_start" => "10.0.0.1", "range_end" => "10.0.0.20"}), %{
+        "gateway" => "must not be inside the range"
+      })
+    end
+
+    test "422 for a range larger than 65536 addresses" do
+      body = Map.merge(@valid, %{"subnet_mask" => "255.254.0.0", "range_start" => "10.0.0.2", "range_end" => "10.1.0.2"})
+      assert_invalid(body, %{"range_end" => "range must hold at most 65536 addresses"})
+    end
+
+    test "409 for a range that overlaps an existing pool" do
+      %{"id" => first} = post_json("/pools", @valid) |> assert_json(201)
+      overlapping = Map.merge(@valid, %{"range_start" => "10.0.0.105", "range_end" => "10.0.0.115"})
+
+      conn = post_json("/pools", overlapping)
+      assert assert_json(conn, 409) == %{"error" => "pool conflict", "details" => "range overlaps pool #{first}"}
+      assert {:ok, [_]} = Store.list_pools()
+    end
+
+    test "409 for a second local pool" do
+      %{"id" => first} = post_json("/pools", Map.put(@valid, "local", true)) |> assert_json(201)
+
+      conn = post_json("/pools", Map.put(@other_range, "local", true))
+      assert assert_json(conn, 409) == %{"error" => "pool conflict", "details" => "a local pool already exists: #{first}"}
+      assert post_json("/pools", @other_range).status == 201
     end
 
     test "422 for a non-boolean local" do
@@ -280,7 +334,7 @@ defmodule Shatter.API.RouterTest do
 
     test "only deletes the addressed pool" do
       %{"id" => keep} = post_json("/pools", @valid) |> assert_json(201)
-      %{"id" => drop} = post_json("/pools", @valid) |> assert_json(201)
+      %{"id" => drop} = post_json("/pools", @other_range) |> assert_json(201)
 
       assert conn(:delete, "/pools/#{drop}") |> call() |> Map.fetch!(:status) == 204
       assert {:ok, [%Pool{id: ^keep}]} = Store.list_pools()

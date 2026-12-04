@@ -191,6 +191,43 @@ defmodule Shatter.Store do
     end
   end
 
+  @doc """
+  Inserts `pool` unless it conflicts with a stored pool: its range overlaps
+  another pool's, or it is `local` and a local pool exists already (there must
+  be one unambiguous pool for non-relayed clients). The check and the write run
+  in one transaction. `{:error, {:conflict, message}}` on a conflict.
+  """
+  @spec insert_new_pool(Pool.t()) :: :ok | {:error, {:conflict, String.t()}} | {:error, term()}
+  def insert_new_pool(%Pool{} = pool) do
+    transaction(fn ->
+      existing = :mnesia.match_object({:pools, :_, :_, :_, :_, :_, :_, :_, :_}) |> Enum.map(&record_to_pool/1)
+
+      case pool_conflict(existing, pool) do
+        nil -> :mnesia.write(pool_to_record(pool))
+        message -> :mnesia.abort({:conflict, message})
+      end
+    end)
+    |> case do
+      {:ok, :ok} -> :ok
+      error -> error
+    end
+  end
+
+  defp pool_conflict(existing, pool) do
+    overlapping = Enum.find(existing, &ranges_overlap?(&1, pool))
+    local = pool.local && Enum.find(existing, & &1.local)
+
+    cond do
+      overlapping -> "range overlaps pool #{overlapping.id}"
+      local -> "a local pool already exists: #{local.id}"
+      true -> nil
+    end
+  end
+
+  defp ranges_overlap?(%Pool{} = a, %Pool{} = b) do
+    ip_to_int(a.range_start) <= ip_to_int(b.range_end) and ip_to_int(b.range_start) <= ip_to_int(a.range_end)
+  end
+
   @spec get_pool(term()) :: {:ok, Pool.t()} | {:error, :not_found} | {:error, term()}
   def get_pool(id) do
     case txn(fn -> :mnesia.read(:pools, id) end) do

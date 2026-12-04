@@ -216,6 +216,7 @@ The server rejects a body with:
 | `400` | the body is not valid JSON |
 | `413` | the body is larger than 64 KiB |
 | `422` | the body is valid JSON but not an object, or the pool is invalid |
+| `409` | the pool's range overlaps an existing pool, or it is `local` and a local pool already exists |
 
 An invalid pool returns every problem at once, keyed by field:
 
@@ -241,11 +242,12 @@ Validation rules:
 - `subnet_mask` must be contiguous and non-zero, for example `255.255.255.0` (not `255.0.255.0`).
 - `range_start` must not be greater than `range_end`.
 - `range_start` and `range_end` must both be in the gateway's subnet.
-- `dns_servers` must be a non-empty list of IPv4 strings.
-- `lease_duration_seconds` must be a positive integer.
+- The range holds at most 65,536 addresses. It must not include the subnet's network or broadcast address (masks up to /30) or the gateway.
+- `dns_servers` must be a non-empty list of at most 8 IPv4 strings.
+- `lease_duration_seconds` must be a positive integer of at most 4,294,967,295, because DHCP option 51 is 32 bits.
 - `local`, if present, must be a boolean.
 
-The server checks the range rules only after the individual fields are valid.
+The server checks the range rules only after the individual fields are valid. Conflicts with stored pools are checked last, in the same transaction as the insert, and return `409` with `{"error":"pool conflict","details":"range overlaps pool <id>"}`. There must be exactly one pool that serves non-relayed clients, so a second `local` pool also returns `409`.
 
 ### List pools
 

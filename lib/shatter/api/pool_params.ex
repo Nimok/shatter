@@ -16,6 +16,14 @@ defmodule Shatter.API.PoolParams do
 
   @type errors :: %{optional(String.t()) => String.t()}
 
+  # Option 51 is 32 bits on the wire.
+  @max_lease_seconds 0xFFFFFFFF
+  # Option 6 has a one-byte length (63 addresses at most); 8 keeps replies
+  # well inside the 576-byte minimum every client must accept.
+  @max_dns_servers 8
+  # Allocation walks the range; keep it to a /16.
+  @max_range_size 65_536
+
   @spec to_pool(map(), term()) :: {:ok, Pool.t()} | {:error, errors()}
   def to_pool(params, id) when is_map(params) do
     {fields, errors} =
@@ -61,6 +69,9 @@ defmodule Shatter.API.PoolParams do
 
   defp field(key, {:ok, value}) when key in @ip_fields, do: parse_ip(value)
 
+  defp field("dns_servers", {:ok, values}) when is_list(values) and length(values) > @max_dns_servers,
+    do: {:error, "must list at most #{@max_dns_servers} servers"}
+
   defp field("dns_servers", {:ok, [_ | _] = values}) do
     parsed = Enum.map(values, &parse_ip/1)
 
@@ -70,6 +81,9 @@ defmodule Shatter.API.PoolParams do
   end
 
   defp field("dns_servers", {:ok, _}), do: {:error, "must be a non-empty list of IPv4 address strings"}
+
+  defp field("lease_duration_seconds", {:ok, value}) when is_integer(value) and value > @max_lease_seconds,
+    do: {:error, "must be at most #{@max_lease_seconds} (DHCP option 51 is 32 bits)"}
 
   defp field("lease_duration_seconds", {:ok, value}) when is_integer(value) and value > 0, do: {:ok, value}
   defp field("lease_duration_seconds", {:ok, _}), do: {:error, "must be a positive integer"}
@@ -81,10 +95,20 @@ defmodule Shatter.API.PoolParams do
   # ── Rules spanning several fields (only checked once those fields are valid) ──
 
   defp cross_field_errors(%{"range_start" => rs, "range_end" => re, "subnet_mask" => mask, "gateway" => gw}) do
+    {first, last, m} = {ip_to_int(rs), ip_to_int(re), ip_to_int(mask)}
+    network = first &&& m
+    broadcast = network ||| (bnot(m) &&& 0xFFFFFFFF)
+    # /31 and /32 have no network or broadcast address to protect (RFC 3021).
+    host_bits? = m < 0xFFFFFFFE
+
     %{}
-    |> put_if(ip_to_int(rs) > ip_to_int(re), "range_start", "must not be greater than range_end")
+    |> put_if(first > last, "range_start", "must not be greater than range_end")
     |> put_if(not same_subnet?(rs, gw, mask), "range_start", "must be in the gateway's subnet")
     |> put_if(not same_subnet?(re, gw, mask), "range_end", "must be in the gateway's subnet")
+    |> put_if(first <= last and last - first + 1 > @max_range_size, "range_end", "range must hold at most #{@max_range_size} addresses")
+    |> put_if(host_bits? and first <= network and network <= last, "range_start", "range must not include the subnet's network address")
+    |> put_if(host_bits? and first <= broadcast and broadcast <= last, "range_end", "range must not include the subnet's broadcast address")
+    |> put_if(first <= ip_to_int(gw) and ip_to_int(gw) <= last, "gateway", "must not be inside the range")
   end
 
   defp cross_field_errors(_fields), do: %{}
