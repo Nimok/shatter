@@ -1,0 +1,41 @@
+defmodule Shatter.DHCP.ReplyTest do
+  use ExUnit.Case, async: true
+
+  alias Shatter.DHCP.Reply
+
+  @zero {0, 0, 0, 0}
+  @bcast {255, 255, 255, 255}
+  @server {10, 0, 0, 2}
+
+  defp request(fields), do: Map.merge(%{op: 1, htype: 1, hlen: 6, xid: 1, flags: 0, ciaddr: @zero, giaddr: @zero, chaddr: <<1, 2, 3, 4, 5, 6>>}, Map.new(fields))
+
+  @ack %{options: [{53, 5}]}
+
+  describe "destination/2 (RFC 2131 §4.1)" do
+    test "a relayed message is answered to the relay on port 67, NAK included" do
+      req = request(giaddr: {10, 1, 0, 1}, ciaddr: {10, 1, 0, 50})
+      assert Reply.destination(req, @ack) == {{10, 1, 0, 1}, 67}
+      assert Reply.destination(req, Reply.nak(req, @server)) == {{10, 1, 0, 1}, 67}
+    end
+
+    test "a NAK without a relay is always broadcast" do
+      req = request(ciaddr: {10, 0, 0, 50})
+      assert Reply.destination(req, Reply.nak(req, @server)) == {@bcast, 68}
+    end
+
+    test "a client with an address (RENEWING, REBINDING, INFORM) gets unicast to ciaddr:68" do
+      req = request(ciaddr: {10, 0, 0, 50}, flags: 0x8000)
+      assert Reply.destination(req, @ack) == {{10, 0, 0, 50}, 68}
+    end
+
+    test "a client without an address gets a broadcast" do
+      req = request([])
+      assert Reply.destination(req, @ack) == {@bcast, 68}
+    end
+  end
+
+  test "a relayed NAK has the broadcast flag set" do
+    nak = Reply.nak(request(giaddr: {10, 1, 0, 1}), @server)
+    assert Bitwise.band(nak.flags, 0x8000) == 0x8000
+  end
+end

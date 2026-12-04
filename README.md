@@ -24,10 +24,26 @@ Shatter.Application
 
 - `Shatter.DHCP.Packet` — pure binary ↔ struct parser/serializer for DHCPv4 packets
 - `Shatter.DHCP.Options` — DHCP option encoding/decoding
-- `Shatter.Lease` — lease struct with state machine (`offered → bound → expired`)
+- `Shatter.DHCP.Reply` — builds OFFER/ACK/NAK replies and picks where each is sent (RFC 2131 §4.1)
+- `Shatter.Lease` — lease struct with state machine (`offered → bound → expired`, plus `declined`)
 - `Shatter.Pool` — pool struct with IP range enumeration
 - `Shatter.Store` — Mnesia layer; all reads and writes go through here
-- `Shatter.Allocator` — lease allocation logic: find-or-allocate, MAC reuse, pool exhaustion
+- `Shatter.Allocator` — lease decisions, each in one Mnesia transaction: find-or-allocate (honouring a requested IP), bind, renew, release, decline
+- `Shatter.Network.RequestHandler` — a DISCOVER starts an exchange (OFFER, then wait for the REQUEST); every other message is answered once from the store
+
+## DHCP behaviour
+
+| Client message | Server response |
+|----------------|-----------------|
+| DISCOVER | OFFER: the client's active lease in the pool, else the requested IP (option 50) if it is in the pool and free, else the first free address. Never a NAK (RFC 2131 forbids one in reply to DISCOVER) |
+| REQUEST, SELECTING (option 54) | Another server's ID: silent. Ours: ACK if the address is still this client's or free, NAK if someone else took it meanwhile |
+| REQUEST, INIT-REBOOT (option 50, no 54) | ACK if the address is this client's lease (active, or lapsed and not reused); NAK if it is outside the client's network or held by another client; silent if we have no record of the client |
+| REQUEST, RENEWING / REBINDING (ciaddr set) | ACK and restart the lease clock if the lease on ciaddr is this client's; NAK if another client holds it; silent if we have no record |
+| RELEASE | The client's lease is marked `expired`; the address is free at once. No reply |
+| DECLINE | The address is held as `declined` (for no one) for one lease duration of its pool, so it is not handed out. No reply |
+| INFORM | ACK with mask, router and DNS only: yiaddr 0, no lease time |
+
+Replies go to the relay (`giaddr:67`) when there is one; otherwise a NAK is broadcast, a client with an address (`ciaddr`) gets unicast to `ciaddr:68`, and anything else is broadcast. Hostname (option 12) and client identifier (option 61) are recorded on the lease.
 
 ## Running
 
@@ -123,12 +139,12 @@ KEEP=1 e2e/run.sh     # leave the server container running afterwards to inspect
 |--------|----------------|
 | busybox `udhcpc` | A full DISCOVER/OFFER/REQUEST/ACK cycle, and the mask, router, DNS, lease time and server ID it receives |
 | nmap `broadcast-dhcp-discover` | That a second, independent parser decodes the OFFER |
-| busybox `udhcpc`, 70 s | Renewal, rebinding, expiry and getting a new lease across several lease periods |
-| `e2e/probe.py` | Wire format and edge cases, using a client with its own encoder and strict parser: resent DISCOVERs, shared `xid`s, re-DISCOVER while bound, another server's ID, NAK, malformed packets, relay (`giaddr`) and a client moving subnet. It also fills the pool, then checks expiry and that an ACK restarts the lease clock. It runs last because it leaves the pool full |
+| busybox `udhcpc`, 70 s | That a real client keeps its lease across several lease periods by renewing it, and never loses it |
+| `e2e/probe.py` | Wire format and edge cases, using a client with its own encoder and strict parser: resent DISCOVERs, shared `xid`s, re-DISCOVER while bound, another server's ID, NAK, malformed packets, relay (`giaddr`), a client moving subnet, RENEWING / REBINDING / INIT-REBOOT, RELEASE, DECLINE, INFORM and DISCOVER with a requested IP. It also fills the pool, then checks expiry and that an ACK restarts the lease clock. It runs last because it leaves the pool full. The probe container sits on the local pool's last address (`10.77.0.119`) and leases it, so the server's unicast replies to `ciaddr` reach it |
 
 Afterwards the runner fails if the server log contains any crash report.
 
-**Output.** Each line starts with `PASS`, `FAIL`, `GAP` or `NOTE`. A `GAP` is a known missing feature tied to an issue, such as renewal (#7); it doesn't fail the run. Once the feature lands, turn that `GAP` into a hard check.
+**Output.** Each line starts with `PASS`, `FAIL`, `GAP` or `NOTE`. A `GAP` is a known missing feature tied to an issue; it doesn't fail the run. Once the feature lands, turn that `GAP` into a hard check.
 
 **Adding a check.** Add a scenario function to `e2e/probe.py` and include it in the list at the bottom of the file. If it needs different pools, change `e2e/seed.exs` and the constants at the top of `probe.py` together.
 
