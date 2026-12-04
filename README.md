@@ -43,6 +43,17 @@ iex --name a@127.0.0.1 -S mix
 iex --name b@127.0.0.1 -S mix
 ```
 
+### Lease reaper
+
+Every node runs a `Shatter.LeaseReaper` that periodically deletes, in one Mnesia transaction, every lease whose `expires_at` has passed or whose state is `:expired`. Expired leases already stop holding their IP when `expires_at` passes; the reaper only cleans up their records. Concurrent sweeps from several nodes are harmless, and an aborted sweep is logged as a warning and retried at the next interval.
+
+```elixir
+# config/config.exs — default 60 s
+config :shatter, Shatter.LeaseReaper, interval_ms: 60_000
+```
+
+`Shatter.LeaseReaper.sweep/1` runs a sweep on demand and returns `{:ok, deleted_leases}`.
+
 ## Testing
 
 ```bash
