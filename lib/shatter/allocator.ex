@@ -1,37 +1,154 @@
 defmodule Shatter.Allocator do
-  @moduledoc false
+  @moduledoc """
+  Lease decisions. Each public function runs in one Mnesia transaction, so the
+  check of the record currently at an address and the write that follows it
+  cannot interleave with another process or node.
+
+  The `:leases` table holds one record per IP. A record *holds* its address
+  while `expires_at` is in the future and its state is:
+
+    * `:offered` or `:bound` — held for the record's `mac`;
+    * `:declined` — held for no one: a client reported the address in use on
+      the network (DHCPDECLINE), so it is kept out of allocation for one lease
+      duration of its pool. `mac` is the client that declined it.
+
+  `:expired` records, and any record past `expires_at`, hold nothing.
+  """
 
   alias Shatter.{Lease, Pool}
 
-  @spec allocate(binary(), Pool.t()) :: {:ok, Lease.t()} | {:error, :pool_exhausted} | {:error, term()}
-  def allocate(mac, %Pool{} = pool) do
-    :mnesia.transaction(fn ->
+  @typedoc "Client details recorded on the lease when present (options 12 and 61)."
+  @type client_opts :: [hostname: binary() | nil, client_id: binary() | nil]
+
+  @doc """
+  Finds this MAC's active lease in `pool`, or offers a free address.
+
+  `requested_ip:` (DISCOVER option 50) is honoured when the MAC has no active
+  lease in the pool and that address is in the pool and free.
+  """
+  @spec allocate(binary(), Pool.t(), [{:requested_ip, :inet.ip4_address() | nil} | {atom(), term()}]) ::
+          {:ok, Lease.t()} | {:error, :pool_exhausted} | {:error, term()}
+  def allocate(mac, %Pool{} = pool, opts \\ []) do
+    transaction(fn ->
       now = DateTime.utc_now()
 
       case find_active_lease(mac, pool, now) do
         {:ok, lease} ->
           lease
 
-        {:error, :not_found} ->
-          case find_available_ip(pool, now) do
-            {:ok, ip} ->
-              lease = build_lease(ip, mac, pool, now)
-              :ok = :mnesia.write(lease_record(lease))
-              lease
-
-            {:error, :pool_exhausted} ->
+        :error ->
+          ip =
+            requested_free_ip(pool, opts[:requested_ip], now) || first_free_ip(pool, now) ||
               :mnesia.abort(:pool_exhausted)
-          end
+
+          write(%Lease{
+            ip: ip,
+            mac: mac,
+            expires_at: DateTime.add(now, pool.lease_duration_seconds, :second),
+            state: :offered,
+            hostname: opts[:hostname],
+            client_id: opts[:client_id],
+            granted_by_node: node()
+          })
       end
     end)
-    |> case do
-      {:atomic, lease} -> {:ok, lease}
-      {:aborted, :pool_exhausted} -> {:error, :pool_exhausted}
-      {:aborted, reason} -> {:error, reason}
-    end
+  end
+
+  @doc """
+  Binds `ip` to `mac` for a full lease duration (SELECTING: the REQUEST for an
+  address this server offered). Succeeds when the record at `ip` is this
+  MAC's, absent, or holds nothing; `{:error, :taken}` when it holds the address
+  for another MAC, or the address is declined — e.g. the offer expired and the
+  address went to someone else before this REQUEST arrived.
+  """
+  @spec bind(binary(), :inet.ip4_address(), Pool.t(), client_opts()) ::
+          {:ok, Lease.t()} | {:error, :taken} | {:error, term()}
+  def bind(mac, ip, %Pool{} = pool, opts \\ []), do: claim(mac, ip, pool, opts, false)
+
+  @doc """
+  Extends this MAC's lease on `ip` (RENEWING, REBINDING, INIT-REBOOT).
+
+  Like `bind/4`, but the record at `ip` must be this MAC's — active, or lapsed
+  and not taken since. `{:error, :taken}` when the address is held for another
+  MAC or declined; `{:error, :not_found}` when there is no record of this
+  client on it (RFC 2131 §4.3.2: the server then stays silent).
+  """
+  @spec renew(binary(), :inet.ip4_address(), Pool.t(), client_opts()) ::
+          {:ok, Lease.t()} | {:error, :taken | :not_found} | {:error, term()}
+  def renew(mac, ip, %Pool{} = pool, opts \\ []), do: claim(mac, ip, pool, opts, true)
+
+  @doc """
+  DHCPRELEASE: marks this MAC's lease on `ip` `:expired`, which frees the
+  address at once. `{:error, :not_found}` if the lease there is not this MAC's.
+  """
+  @spec release(binary(), :inet.ip4_address()) :: {:ok, Lease.t()} | {:error, :not_found} | {:error, term()}
+  def release(mac, ip) do
+    transaction(fn ->
+      case read(ip) do
+        %Lease{mac: ^mac, state: state} = lease when state in [:offered, :bound] -> write(%{lease | state: :expired})
+        _ -> :mnesia.abort(:not_found)
+      end
+    end)
+  end
+
+  @doc """
+  DHCPDECLINE: the client found `ip` in use on the network. Only the client the
+  address was leased to can decline it (so a client cannot take arbitrary
+  addresses out of the pool); the address is then held as `:declined` for one
+  lease duration of `pool`. `{:error, :not_found}` otherwise.
+  """
+  @spec decline(binary(), :inet.ip4_address(), Pool.t()) :: {:ok, Lease.t()} | {:error, :not_found} | {:error, term()}
+  def decline(mac, ip, %Pool{} = pool) do
+    transaction(fn ->
+      case read(ip) do
+        %Lease{mac: ^mac, state: state} = lease when state in [:offered, :bound] ->
+          expires_at = DateTime.add(DateTime.utc_now(), pool.lease_duration_seconds, :second)
+          write(%{lease | state: :declined, expires_at: expires_at, granted_by_node: node()})
+
+        _ ->
+          :mnesia.abort(:not_found)
+      end
+    end)
   end
 
   # ── Private ────────────────────────────────────────────────────────────────
+
+  defp claim(mac, ip, pool, opts, own_record_required?) do
+    transaction(fn ->
+      now = DateTime.utc_now()
+
+      case read(ip) do
+        %Lease{mac: ^mac, state: state} = own when state != :declined ->
+          write(bound(own, pool, opts, now))
+
+        %Lease{} = other ->
+          cond do
+            held?(other, now) -> :mnesia.abort(:taken)
+            own_record_required? -> :mnesia.abort(:not_found)
+            true -> write(bound(%Lease{ip: ip, mac: mac, expires_at: now, state: :bound}, pool, opts, now))
+          end
+
+        nil when own_record_required? ->
+          :mnesia.abort(:not_found)
+
+        nil ->
+          write(bound(%Lease{ip: ip, mac: mac, expires_at: now, state: :bound}, pool, opts, now))
+      end
+    end)
+  end
+
+  # The lease runs from the ACK: option 51 promises the client a full
+  # lease_duration_seconds from now. Client details only overwrite when sent.
+  defp bound(%Lease{} = lease, %Pool{lease_duration_seconds: dur}, opts, now) do
+    %{
+      lease
+      | state: :bound,
+        expires_at: DateTime.add(now, dur, :second),
+        hostname: opts[:hostname] || lease.hostname,
+        client_id: opts[:client_id] || lease.client_id,
+        granted_by_node: node()
+    }
+  end
 
   # Only a lease inside this pool's range counts: a client that moved to another
   # subnet must not be handed back an address from its old pool.
@@ -42,32 +159,55 @@ defmodule Shatter.Allocator do
       |> Enum.filter(&(Lease.active?(&1, now) and Pool.contains?(pool, &1.ip)))
 
     case active do
-      [] -> {:error, :not_found}
+      [] -> :error
       leases -> {:ok, Enum.max_by(leases, & &1.expires_at, DateTime)}
     end
   end
 
-  defp find_available_ip(%Pool{} = pool, now) do
-    taken = taken_ips(now)
-    available = pool |> Pool.ip_range() |> Enum.find(&(not MapSet.member?(taken, &1)))
-    if available, do: {:ok, available}, else: {:error, :pool_exhausted}
+  defp requested_free_ip(_pool, nil, _now), do: nil
+
+  defp requested_free_ip(pool, ip, now) do
+    free? =
+      case read(ip) do
+        nil -> true
+        lease -> not held?(lease, now)
+      end
+
+    if Pool.contains?(pool, ip) and free?, do: ip
   end
 
-  defp taken_ips(now) do
-    :mnesia.match_object({:leases, :_, :_, :_, :_, :_, :_, :_, :_})
-    |> Enum.map(&record_to_lease/1)
-    |> Enum.filter(&Lease.active?(&1, now))
-    |> MapSet.new(& &1.ip)
+  defp first_free_ip(%Pool{} = pool, now) do
+    taken =
+      :mnesia.match_object({:leases, :_, :_, :_, :_, :_, :_, :_, :_})
+      |> Enum.map(&record_to_lease/1)
+      |> Enum.filter(&held?(&1, now))
+      |> MapSet.new(& &1.ip)
+
+    pool |> Pool.ip_range() |> Enum.find(&(not MapSet.member?(taken, &1)))
   end
 
-  defp build_lease(ip, mac, %Pool{lease_duration_seconds: dur}, now) do
-    %Lease{
-      ip: ip,
-      mac: mac,
-      expires_at: DateTime.add(now, dur, :second),
-      state: :offered,
-      granted_by_node: node()
-    }
+  # Like Lease.active?/2, but a declined address is also held (for no one).
+  defp held?(%Lease{state: state, expires_at: expires_at}, now) do
+    state in [:offered, :bound, :declined] and DateTime.compare(expires_at, now) == :gt
+  end
+
+  defp transaction(fun) do
+    case :mnesia.transaction(fun) do
+      {:atomic, lease} -> {:ok, lease}
+      {:aborted, reason} -> {:error, reason}
+    end
+  end
+
+  defp read(ip) do
+    case :mnesia.read(:leases, ip) do
+      [record] -> record_to_lease(record)
+      [] -> nil
+    end
+  end
+
+  defp write(%Lease{} = lease) do
+    :ok = :mnesia.write(lease_record(lease))
+    lease
   end
 
   defp lease_record(%Lease{} = l) do

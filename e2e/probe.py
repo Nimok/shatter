@@ -20,13 +20,17 @@ import threading
 import time
 
 SERVER = os.environ.get("SERVER", "10.77.0.2")
+# The probe's own address. run.sh puts it inside the local pool (its last
+# address) so that the probe can lease it: the server answers a RENEWING /
+# REBINDING / INFORM client by unicast to ciaddr:68, and only an address that
+# is really configured on this container's interface gets that reply here.
 ME = os.environ["ME"]
 GATEWAY = "10.77.0.1"
 LEASE = 30
 LOCAL_RANGE = {f"10.77.0.{i}" for i in range(100, 120)}
 RELAY_RANGE = {f"10.77.0.{i}" for i in range(200, 210)}
 MAGIC = b"\x63\x82\x53\x63"
-DISCOVER, OFFER, REQUEST, DECLINE, ACK, NAK, RELEASE = 1, 2, 3, 4, 5, 6, 7
+DISCOVER, OFFER, REQUEST, DECLINE, ACK, NAK, RELEASE, INFORM = 1, 2, 3, 4, 5, 6, 7, 8
 NAMES = {2: "OFFER", 5: "ACK", 6: "NAK"}
 
 results = []
@@ -101,7 +105,8 @@ def parse(data):
         if code not in opts or len(opts[code]) != size:
             problems.append(f"option {code} missing or wrong length")
     if mtype in (OFFER, ACK):
-        for code, size in ((1, 4), (51, 4)):
+        # An ACK to DHCPINFORM (yiaddr 0) grants no lease, so has no lease time.
+        for code, size in ((1, 4), (51, 4)) if addrs[1] != "0.0.0.0" else ((1, 4),):
             if len(opts.get(code, b"")) != size:
                 problems.append(f"option {code} missing or wrong length")
         for code in (3, 6):
@@ -275,7 +280,12 @@ def s_other_server():
     bcast(build(REQUEST, mac, xid, opts=[(50, ip(offer[0]["yiaddr"])), (54, ip("10.77.0.99"))]))
     check("REQUEST naming another server gets no reply", not collect(client, xid, mac))
     bcast(build(REQUEST, mac, xid, opts=[(50, ip(offer[0]["yiaddr"])), (54, ip(SERVER))]))
-    check("…and that exchange is over (a late REQUEST to us is dropped)", not collect(client, xid, mac))
+    r = collect(client, xid, mac)
+    check("…a late REQUEST to us is checked against the store and ACKed (the offer is still this client's)",
+          r and r[0]["type"] == ACK and r[0]["yiaddr"] == offer[0]["yiaddr"],
+          NAMES.get(r[0]["type"]) if r else "no reply")
+    if r and r[0]["type"] == ACK:
+        acked.append((r[0]["yiaddr"], mac, time.time()))
 
 
 def s_nak():
@@ -328,20 +338,106 @@ def s_moving_client():
           f"had {ack['yiaddr']}, offered {offer[0]['yiaddr'] if offer else '-'}")
 
 
-def s_renew_release():
+def reply_name(r):
+    return NAMES.get(r[0]["type"], r[0]["type"]) if r else "no reply"
+
+
+def s_renew_rebind():
+    """Leases the probe's own address (ME), so the unicast replies to ciaddr reach us."""
+    mac, xid = rmac(), nx()
+    bcast(build(DISCOVER, mac, xid, opts=[(50, ip(ME))]))
+    offer = collect(client, xid, mac)
+    if not check("DISCOVER with option 50 = a free pool address is offered exactly that address",
+                 offer and offer[0]["yiaddr"] == ME, offer[0]["yiaddr"] if offer else "no offer"):
+        return
+    bcast(build(REQUEST, mac, xid, opts=[(50, ip(ME)), (54, ip(SERVER))]))
+    r = collect(client, xid, mac)
+    if not check("Renewal: initial lease on the probe's own address", r and r[0]["type"] == ACK, reply_name(r)):
+        return
+    acked.append((ME, mac, time.time()))
+
+    time.sleep(2)  # so a reset lease clock is distinguishable from the original one
+    xid = nx()
+    client.sendto(build(REQUEST, mac, xid, ciaddr=ME), (SERVER, 67))  # RENEWING: unicast, ciaddr, no 50/54
+    r = collect(client, xid, mac)
+    check("RENEWING REQUEST (unicast, ciaddr) is ACKed by unicast to ciaddr:68 with a full lease",
+          r and r[0]["type"] == ACK and r[0]["yiaddr"] == ME and r[0]["ciaddr"] == ME
+          and r[0]["opts"].get(51) == struct.pack("!I", LEASE), reply_name(r))
+
+    xid = nx()
+    bcast(build(REQUEST, mac, xid, ciaddr=ME))  # REBINDING: broadcast, ciaddr, no 50/54
+    r = collect(client, xid, mac)
+    check("REBINDING REQUEST (broadcast, ciaddr) is ACKed", r and r[0]["type"] == ACK and r[0]["yiaddr"] == ME,
+          reply_name(r))
+
+    other, xid = rmac(), nx()
+    client.sendto(build(REQUEST, other, xid, ciaddr=ME), (SERVER, 67))
+    r = collect(client, xid, other)
+    check("RENEWING an address leased to another MAC is NAKed", r and r[0]["type"] == NAK, reply_name(r))
+
+
+def s_init_reboot():
     mac = rmac()
     _, _, ack = dora(mac)
-    if not check("Renewal: initial lease", is_ack(ack)):
+    if not check("INIT-REBOOT: initial lease", is_ack(ack)):
         return
     leased, xid = ack["yiaddr"], nx()
-    client.sendto(build(REQUEST, mac, xid, ciaddr=leased), (SERVER, 67))  # RENEWING: unicast, ciaddr, no 50/54
+    bcast(build(REQUEST, mac, xid, opts=[(50, ip(leased))]))  # INIT-REBOOT: option 50, no 54, ciaddr 0
     r = collect(client, xid, mac)
-    if r and r[0]["type"] == ACK:
-        report("PASS", "RENEWING REQUEST is ACKed")
-    else:
-        report("GAP", "RENEWING REQUEST gets no reply (issue #7)")
+    check("INIT-REBOOT for the client's own address is ACKed", r and r[0]["type"] == ACK and r[0]["yiaddr"] == leased,
+          reply_name(r))
+    other, xid = rmac(), nx()
+    bcast(build(REQUEST, other, xid, opts=[(50, ip(leased))]))
+    r = collect(client, xid, other)
+    check("INIT-REBOOT for an address leased to another MAC is NAKed",
+          r and r[0]["type"] == NAK and r[0]["yiaddr"] == "0.0.0.0", reply_name(r))
+    stranger, xid = rmac(), nx()
+    bcast(build(REQUEST, stranger, xid, opts=[(50, ip("10.77.0.5"))]))
+    r = collect(client, xid, stranger)
+    check("INIT-REBOOT for an address outside the client's network is NAKed", r and r[0]["type"] == NAK, reply_name(r))
+
+
+def s_release():
+    mac = rmac()
+    _, _, ack = dora(mac)
+    if not check("RELEASE: initial lease", is_ack(ack)):
+        return
+    leased = ack["yiaddr"]
     client.sendto(build(RELEASE, mac, nx(), ciaddr=leased, opts=[(54, ip(SERVER))]), (SERVER, 67))
-    report("NOTE", f"RELEASE of {leased} sent; it is ignored, so the IP stays held until expiry (issue #7)")
+    time.sleep(0.5)
+    other, xid = rmac(), nx()
+    bcast(build(DISCOVER, other, xid, opts=[(50, ip(leased))]))
+    offer = collect(client, xid, other)
+    check("After RELEASE, another MAC DISCOVERing with option 50 = that address is offered exactly it",
+          offer and offer[0]["yiaddr"] == leased, f"released {leased}, offered {offer[0]['yiaddr'] if offer else '-'}")
+
+
+def s_decline():
+    mac = rmac()
+    _, _, ack = dora(mac)
+    if not check("DECLINE: initial lease", is_ack(ack)):
+        return
+    declined = ack["yiaddr"]
+    bcast(build(DECLINE, mac, nx(), opts=[(50, ip(declined)), (54, ip(SERVER))]))
+    time.sleep(0.5)
+    other, xid = rmac(), nx()
+    bcast(build(DISCOVER, other, xid, opts=[(50, ip(declined))]))
+    offer = collect(client, xid, other)
+    check("A DECLINEd address is not offered again, even when requested",
+          offer and offer[0]["yiaddr"] != declined, f"declined {declined}, offered {offer[0]['yiaddr'] if offer else '-'}")
+
+
+def s_inform():
+    mac, xid = rmac(), nx()
+    client.sendto(build(INFORM, mac, xid, ciaddr=ME), (SERVER, 67))
+    r = collect(client, xid, mac)
+    if not check("INFORM is ACKed (by unicast to ciaddr:68)", r and r[0]["type"] == ACK, reply_name(r)):
+        return
+    a = r[0]
+    check("INFORM ACK carries configuration only: yiaddr 0, no lease time (51), mask/router/DNS present",
+          a["yiaddr"] == "0.0.0.0" and 51 not in a["opts"] and a["opts"].get(1) == ip("255.255.255.0")
+          and a["opts"].get(3) == ip(GATEWAY) and a["opts"].get(6) == ip("1.1.1.1") + ip("8.8.8.8"),
+          f"yiaddr {a['yiaddr']}, options {sorted(a['opts'])}")
 
 
 def s_exhaustion_expiry_and_extension():
@@ -386,9 +482,10 @@ def s_no_double_binding():
     check("No IP was ACKed to two different MACs within one lease period", not clashes, str(clashes[:3]))
 
 
-for scenario in (s_basic, s_retransmit, s_shared_xid, s_rediscover_while_bound, s_other_server, s_nak,
-                 s_malformed, s_relay, s_moving_client, s_renew_release, s_exhaustion_expiry_and_extension,
-                 s_no_double_binding):
+# s_renew_rebind goes first: it needs ME, the pool's last address, still free.
+for scenario in (s_renew_rebind, s_basic, s_retransmit, s_shared_xid, s_rediscover_while_bound, s_other_server, s_nak,
+                 s_malformed, s_relay, s_moving_client, s_init_reboot, s_release, s_decline, s_inform,
+                 s_exhaustion_expiry_and_extension, s_no_double_binding):
     try:
         scenario()
     except Exception as e:  # a crash in one scenario is a FAIL, not a stop
