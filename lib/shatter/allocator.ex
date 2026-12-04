@@ -14,6 +14,15 @@ defmodule Shatter.Allocator do
 
   `:expired` records, and any record past `expires_at`, hold nothing.
 
+  An `:offered` record holds its address only briefly: `offer_hold_seconds`
+  (config, default 60 s) or the pool's lease duration if that is shorter.
+  The full lease starts at the ACK. The handler also withdraws an offer the
+  client turns down (`withdraw_offer/2`), so unanswered or declined offers
+  don't keep addresses out of the pool (RFC 2131 §3.1 step 4).
+
+  Every function that writes checks, inside its transaction, that the pool
+  still exists: a pool deleted mid-exchange gets `{:error, :no_pool}`.
+
   Every successful call emits a `Shatter.Telemetry` lease event (`:offered`,
   `:granted`, `:released`, `:declined`), and an error from `allocate/3`,
   `bind/4` or `renew/4` emits `:allocation_failed`. Transactions run through
@@ -36,6 +45,7 @@ defmodule Shatter.Allocator do
   def allocate(mac, %Pool{} = pool, opts \\ []) do
     transaction(fn ->
       now = DateTime.utc_now()
+      ensure_pool!(pool)
 
       case find_active_lease(mac, pool, now) do
         {:ok, lease} ->
@@ -49,7 +59,7 @@ defmodule Shatter.Allocator do
           write(%Lease{
             ip: ip,
             mac: mac,
-            expires_at: DateTime.add(now, pool.lease_duration_seconds, :second),
+            expires_at: DateTime.add(now, min(pool.lease_duration_seconds, offer_hold_seconds()), :second),
             state: :offered,
             hostname: opts[:hostname],
             client_id: opts[:client_id],
@@ -119,11 +129,32 @@ defmodule Shatter.Allocator do
     |> on_ok(&Telemetry.lease_declined/1)
   end
 
+  @doc """
+  Withdraws this server's offer of `ip` to `mac`: the client chose another
+  server, or never answered. Only an `:offered` record of this MAC is removed;
+  a bound lease (a client re-DISCOVERing while bound is offered its lease) and
+  anyone else's record are left alone. Returns `:ok` either way.
+  """
+  @spec withdraw_offer(binary(), :inet.ip4_address()) :: :ok | {:error, term()}
+  def withdraw_offer(mac, ip) do
+    transaction(fn ->
+      case read(ip) do
+        %Lease{mac: ^mac, state: :offered} -> :mnesia.delete({:leases, ip})
+        _ -> :ok
+      end
+    end)
+    |> case do
+      {:ok, _} -> :ok
+      error -> error
+    end
+  end
+
   # ── Private ────────────────────────────────────────────────────────────────
 
   defp claim(mac, ip, pool, opts, own_record_required?) do
     transaction(fn ->
       now = DateTime.utc_now()
+      ensure_pool!(pool)
 
       case read(ip) do
         %Lease{mac: ^mac, state: state} = own when state != :declined ->
@@ -193,6 +224,12 @@ defmodule Shatter.Allocator do
 
     pool |> Pool.ip_range() |> Enum.find(&(not MapSet.member?(taken, &1)))
   end
+
+  defp ensure_pool!(%Pool{id: id}) do
+    if :mnesia.read(:pools, id) == [], do: :mnesia.abort(:no_pool)
+  end
+
+  defp offer_hold_seconds, do: Application.get_env(:shatter, :offer_hold_seconds, 60)
 
   # Like Lease.active?/2, but a declined address is also held (for no one).
   defp held?(%Lease{state: state, expires_at: expires_at}, now) do
