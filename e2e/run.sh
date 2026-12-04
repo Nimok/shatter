@@ -132,7 +132,7 @@ pass=$((pass + p)); fail=$((fail + f)); gap=$((gap + g))
 echo; echo "== server log"
 log=$($D logs "$SERVER" 2>&1)
 crashes=$(echo "$log" | grep -cE "terminating|\*\* \(")
-echo "$log" | grep -E "\[(warning|error)\]" | sed -E 's/^[0-9:.]+ //; s/xid [0-9]+/xid N/' | sort | uniq -c | sed 's/^/   /'
+echo "$log" | grep -E "\[(warning|error)\]" | sed -E 's/^[0-9:.]+ //; s/(node|mac|ip|peer)=[^ ]+ //g; s/xid [0-9]+/xid N/' | sort | uniq -c | sed 's/^/   /'
 if [ "$crashes" -eq 0 ]; then
   ok "no process crashed in the server"
 else
