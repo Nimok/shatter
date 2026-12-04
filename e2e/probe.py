@@ -9,7 +9,8 @@ Exits 1 if anything FAILs. GAPs do not fail the run; when one is fixed it
 turns into a PASS, and its check should then become a hard `check`.
 
 Run through e2e/run.sh, which provides the network, the server and the pools
-(e2e/seed.exs). The constants below must match that seed.
+(e2e/pools.json, created through POST /pools). The constants below must match
+those pools.
 """
 import os
 import random

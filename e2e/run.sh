@@ -27,6 +27,7 @@ ELIXIR=elixir:1.19
 BUSYBOX=busybox:1.36
 PYTHON=python:3.12-slim
 NMAP=instrumentisto/nmap:7.98
+CURL=curlimages/curl:8.11.1
 
 pass=0 fail=0 gap=0
 ok()   { echo "PASS $*"; pass=$((pass + 1)); }
@@ -42,7 +43,7 @@ trap cleanup EXIT
 
 $D rm -f "$SERVER" >/dev/null 2>&1
 $D network rm "$NET" >/dev/null 2>&1
-for image in $ELIXIR $BUSYBOX $PYTHON $NMAP; do
+for image in $ELIXIR $BUSYBOX $PYTHON $NMAP $CURL; do
   $D image inspect "$image" >/dev/null 2>&1 || $D pull -q "$image" >/dev/null || { echo "cannot pull $image"; exit 2; }
 done
 $D network create --subnet 10.77.0.0/24 --ip-range 10.77.0.0/26 --gateway 10.77.0.1 "$NET" >/dev/null || exit 2
@@ -53,20 +54,41 @@ $D network create --subnet 10.77.0.0/24 --ip-range 10.77.0.0/26 --gateway 10.77.
 $D run -d --name "$SERVER" --network "$NET" --ip 10.77.0.2 \
   -v "$REPO":/src:ro -v shatter-e2e-deps:/work/deps -v shatter-e2e-build:/work/_build "$ELIXIR" bash -c '
     set -e
-    tar -C /src --exclude=./_build --exclude=./deps -cf - . | tar -C /work -xf -
+    tar -C /src --exclude=./_build --exclude=./deps --exclude=./.claude -cf - . | tar -C /work -xf -
     cp /work/e2e/server_config.exs /work/config/dev.exs
     cd /work
     mix local.hex --force >/dev/null && mix local.rebar --force >/dev/null
     mix deps.get >/dev/null && mix compile >/dev/null 2>&1
-    exec mix run --no-halt /work/e2e/seed.exs' >/dev/null || exit 2
+    exec mix run --no-halt' >/dev/null || exit 2
+
+# Talk to the HTTP API from another container on the network, like an operator would.
+# Prints the response body, a newline, then the 3-digit status code.
+api() { $D run --rm --network "$NET" "$CURL" -s -w '\n%{http_code}' "$@" "http://10.77.0.2:4000${API_PATH}"; }
 
 for _ in $(seq 1 300); do
-  $D logs "$SERVER" 2>&1 | grep -q SEEDED && break
+  $D exec "$SERVER" curl -sf -o /dev/null localhost:4000/status 2>/dev/null && break
   $D ps -q --filter "name=$SERVER" | grep -q . || break
   sleep 1
 done
-if ! $D logs "$SERVER" 2>&1 | grep -q SEEDED; then
+if ! $D exec "$SERVER" curl -sf -o /dev/null localhost:4000/status 2>/dev/null; then
   echo "server did not come up:"; $D logs "$SERVER" 2>&1 | tail -40; exit 2
+fi
+
+# Pools are created through the HTTP API (e2e/pools.json), so DHCP below also
+# proves that API-created pools are served.
+echo; echo "== 0. HTTP API: create the pools"
+n=$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))))' "$E2E/pools.json")
+for i in $(seq 0 $((n - 1))); do
+  body=$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1]))[int(sys.argv[2])]))' "$E2E/pools.json" "$i")
+  out=$(API_PATH=/pools api -X POST -H 'content-type: application/json' -d "$body")
+  echo "   POST /pools -> $out"
+  if [ "${out: -3}" = 201 ]; then ok "POST /pools created pool $((i + 1)) of $n"; else bad "POST /pools returned ${out: -3}"; exit 1; fi
+done
+out=$(API_PATH=/pools api)
+if [ "${out: -3}" = 200 ] && [ "$(echo "${out%???}" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')" = "$n" ]; then
+  ok "GET /pools lists the $n pools"
+else
+  bad "GET /pools: $out"
 fi
 echo "server up on 10.77.0.2:67"
 
@@ -127,6 +149,44 @@ echo "$out" | sed 's/^/   /'
 p=$(echo "$out" | grep -c "^PASS"); f=$(echo "$out" | grep -c "^FAIL"); g=$(echo "$out" | grep -c "^GAP")
 pass=$((pass + p)); fail=$((fail + f)); gap=$((gap + g))
 [ $status -ne 0 ] && [ "$f" -eq 0 ] && bad "probe.py exited $status without reporting a FAIL"
+
+# ── 5. HTTP API views after the DHCP traffic ────────────────────────────────
+echo; echo "== 5. HTTP API after the DHCP traffic"
+out=$(API_PATH=/leases api)
+leases=${out%???}
+if [ "${out: -3}" = 200 ] && echo "$leases" | python3 -c '
+import json, sys
+leases = json.load(sys.stdin)
+assert leases, "no active leases"
+for l in leases:
+    assert set(l) >= {"ip", "mac", "expires_at", "state", "hostname", "granted_by_node"}, l
+    assert l["state"] in ("offered", "bound"), l
+    assert l["granted_by_node"] and l["mac"].count(":") == 5, l
+'; then
+  ok "GET /leases returns active leases with ip, mac, expires_at, state, hostname, granted_by_node ($(echo "$leases" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))') leases)"
+else
+  bad "GET /leases: $out"
+fi
+out=$(API_PATH=/status api)
+if [ "${out: -3}" = 200 ] && echo "${out%???}" | python3 -c '
+import json, sys
+s = json.load(sys.stdin)
+assert s["mnesia_status"] == "running" and s["pool_count"] == 2, s
+assert isinstance(s["lease_count"], int) and s["lease_count"] > 0, s
+assert isinstance(s["node"], str) and s["cluster_nodes"] == [], s
+'; then
+  ok "GET /status: running, 2 pools, $(echo "${out%???}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["lease_count"])') active leases"
+else
+  bad "GET /status: $out"
+fi
+out=$(API_PATH=/pools api)
+id=$(echo "${out%???}" | python3 -c 'import json,sys; print([p for p in json.load(sys.stdin) if not p["local"]][0]["id"])')
+d1=$(API_PATH=/pools/$id api -X DELETE); d2=$(API_PATH=/pools/$id api -X DELETE)
+if [ "${d1: -3}" = 204 ] && [ "${d2: -3}" = 404 ]; then
+  ok "DELETE /pools/:id returns 204, then 404 for the same id"
+else
+  bad "DELETE /pools/$id returned ${d1: -3} then ${d2: -3}"
+fi
 
 # ── Server log ───────────────────────────────────────────────────────────────
 echo; echo "== server log"

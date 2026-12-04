@@ -1,0 +1,6 @@
+[
+  {"range_start": "10.77.0.100", "range_end": "10.77.0.119", "subnet_mask": "255.255.255.0",
+   "gateway": "10.77.0.1", "dns_servers": ["1.1.1.1", "8.8.8.8"], "lease_duration_seconds": 30, "local": true},
+  {"range_start": "10.77.0.200", "range_end": "10.77.0.209", "subnet_mask": "255.255.255.0",
+   "gateway": "10.77.0.1", "dns_servers": ["1.1.1.1"], "lease_duration_seconds": 30, "local": false}
+]
