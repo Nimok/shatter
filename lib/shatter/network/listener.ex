@@ -64,26 +64,30 @@ defmodule Shatter.Network.Listener do
   # ── Private ────────────────────────────────────────────────────────────────
 
   defp dispatch(packet, client, state) do
-    case message_type(packet) do
-      1 ->
-        handler_opts =
-          [socket: state.socket, client: client, packet: packet,
-           handler_registry: state.handler_registry, server_ip: state.server_ip] ++
-            if state.handler_timeout, do: [timeout: state.handler_timeout], else: []
+    case {message_type(packet), Registry.lookup(state.handler_registry, RequestHandler.key(packet))} do
+      {1, [{pid, _}]} ->
+        GenServer.cast(pid, {:discover, packet})
 
-        case DynamicSupervisor.start_child(state.handler_supervisor, {RequestHandler, handler_opts}) do
-          {:ok, _} -> :ok
-          {:error, reason} -> Logger.warning("DHCP listener: failed to start handler for xid #{packet.xid}: #{inspect(reason)}")
-        end
+      {1, []} ->
+        start_handler(packet, client, state)
 
-      3 ->
-        case Registry.lookup(state.handler_registry, packet.xid) do
-          [{pid, _}] -> GenServer.cast(pid, {:request, packet})
-          [] -> :ok
-        end
+      {3, [{pid, _}]} ->
+        GenServer.cast(pid, {:request, packet})
 
       _ ->
         :ok
+    end
+  end
+
+  defp start_handler(packet, client, state) do
+    handler_opts =
+      [socket: state.socket, client: client, packet: packet,
+       handler_registry: state.handler_registry, server_ip: state.server_ip] ++
+        if state.handler_timeout, do: [timeout: state.handler_timeout], else: []
+
+    case DynamicSupervisor.start_child(state.handler_supervisor, {RequestHandler, handler_opts}) do
+      {:ok, _} -> :ok
+      {:error, reason} -> Logger.warning("DHCP listener: failed to start handler for xid #{packet.xid}: #{inspect(reason)}")
     end
   end
 

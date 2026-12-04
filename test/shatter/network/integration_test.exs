@@ -65,7 +65,7 @@ defmodule Shatter.Network.IntegrationTest do
     xid
   end
 
-  defp send_request(client, mac, xid, requested_ip, port) do
+  defp send_request(client, mac, xid, requested_ip, port, extra_options \\ []) do
     pkt =
       Packet.serialize(%{
         op: 1, htype: 1, hlen: 6, hops: 0,
@@ -74,7 +74,7 @@ defmodule Shatter.Network.IntegrationTest do
         siaddr: {0, 0, 0, 0}, giaddr: {0, 0, 0, 0},
         chaddr: padded_chaddr(mac),
         sname: "", file: "",
-        options: [{53, 3}, {50, requested_ip}]
+        options: [{53, 3}, {50, requested_ip} | extra_options]
       })
 
     :gen_udp.send(client, {127, 0, 0, 1}, port, pkt)
@@ -87,6 +87,16 @@ defmodule Shatter.Network.IntegrationTest do
         pkt
     after
       timeout -> flunk("no UDP packet received within #{timeout}ms")
+    end
+  end
+
+  defp refute_packet(socket, timeout \\ 200) do
+    receive do
+      {:udp, ^socket, _ip, _port, data} ->
+        {:ok, pkt} = Packet.parse(data)
+        flunk("expected no UDP packet, got #{inspect(pkt)}")
+    after
+      timeout -> :ok
     end
   end
 
@@ -316,7 +326,173 @@ defmodule Shatter.Network.IntegrationTest do
     :gen_udp.close(client)
   end
 
+  test "a retransmitted DISCOVER (same xid) gets the same OFFER again", %{port: port, sup: sup} do
+    client = open_client()
+
+    xid = send_discover(client, @mac_a, port)
+    offer1 = recv_packet(client)
+
+    send_discover(client, @mac_a, port, xid)
+    offer2 = recv_packet(client)
+
+    assert offer2.xid == xid
+    assert offer2.yiaddr == offer1.yiaddr
+    assert DynamicSupervisor.count_children(sup).active == 1
+
+    :gen_udp.close(client)
+  end
+
+  test "two clients using the same xid get separate exchanges", %{port: port} do
+    client_a = open_client()
+    client_b = open_client()
+
+    xid = send_discover(client_a, @mac_a, port)
+    offer_a = recv_packet(client_a)
+
+    send_discover(client_b, @mac_b, port, xid)
+    offer_b = recv_packet(client_b)
+
+    assert offer_b.xid == xid
+    refute offer_b.yiaddr == offer_a.yiaddr
+
+    :gen_udp.close(client_a)
+    :gen_udp.close(client_b)
+  end
+
+  # ── Lease clock ────────────────────────────────────────────────────────────
+
+  test "a client that DISCOVERs again while its lease is bound is ACKed the same IP", %{port: port} do
+    client = open_client()
+
+    xid1 = send_discover(client, @mac_a, port)
+    offer1 = recv_packet(client)
+    send_request(client, @mac_a, xid1, offer1.yiaddr, port)
+    _ack1 = recv_packet(client)
+
+    xid2 = send_discover(client, @mac_a, port)
+    offer2 = recv_packet(client)
+    send_request(client, @mac_a, xid2, offer2.yiaddr, port)
+    ack2 = recv_packet(client)
+
+    assert offer2.yiaddr == offer1.yiaddr
+    assert {53, 5} in ack2.options
+    assert ack2.yiaddr == offer1.yiaddr
+    assert {:ok, %{state: :bound}} = Store.get_lease_by_ip(offer1.yiaddr)
+
+    :gen_udp.close(client)
+  end
+
+  test "the lease runs from the ACK, not from the OFFER", %{port: port} do
+    client = open_client()
+    xid = send_discover(client, @mac_a, port)
+    offer = recv_packet(client)
+    {:ok, offered} = Store.get_lease_by_ip(offer.yiaddr)
+
+    # Stay under the 1 s handler timeout configured for tests.
+    Process.sleep(600)
+    send_request(client, @mac_a, xid, offer.yiaddr, port)
+    _ack = recv_packet(client)
+    {:ok, bound} = Store.get_lease_by_ip(offer.yiaddr)
+
+    assert DateTime.diff(bound.expires_at, offered.expires_at, :millisecond) >= 500
+
+    :gen_udp.close(client)
+  end
+
+  # ── REQUEST edge cases ─────────────────────────────────────────────────────
+
+  test "REQUEST naming another server is not ACKed and leaves the lease offered", %{port: port, sup: sup} do
+    client = open_client()
+    xid = send_discover(client, @mac_a, port)
+    offer = recv_packet(client)
+
+    send_request(client, @mac_a, xid, offer.yiaddr, port, [{54, {10, 9, 9, 9}}])
+
+    refute_packet(client)
+    assert eventually(fn -> DynamicSupervisor.count_children(sup).active == 0 end)
+    assert {:ok, %{state: :offered}} = Store.get_lease_by_ip(offer.yiaddr)
+
+    :gen_udp.close(client)
+  end
+
+  test "REQUEST naming this server is ACKed", %{port: port} do
+    client = open_client()
+    xid = send_discover(client, @mac_a, port)
+    offer = recv_packet(client)
+    {54, server_id} = List.keyfind(offer.options, 54, 0)
+
+    send_request(client, @mac_a, xid, offer.yiaddr, port, [{54, server_id}])
+    ack = recv_packet(client)
+
+    assert {53, 5} in ack.options
+
+    :gen_udp.close(client)
+  end
+
+  test "REQUEST for a different IP than offered gets a NAK", %{port: port, sup: sup} do
+    client = open_client()
+    xid = send_discover(client, @mac_a, port)
+    offer = recv_packet(client)
+
+    send_request(client, @mac_a, xid, {10, 0, 0, 200}, port)
+    nak = recv_packet(client)
+
+    assert nak.xid == xid
+    assert {53, 6} in nak.options
+    assert nak.yiaddr == {0, 0, 0, 0}
+    assert eventually(fn -> DynamicSupervisor.count_children(sup).active == 0 end)
+    assert {:ok, %{state: :offered}} = Store.get_lease_by_ip(offer.yiaddr)
+
+    :gen_udp.close(client)
+  end
+
   # ── Robustness ─────────────────────────────────────────────────────────────
+
+  test "pool exhaustion logs a warning instead of crashing the handler", %{port: port, sup: sup} do
+    :ok = Store.insert_pool(%{@pool | range_end: @pool.range_start})
+    client = open_client()
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        send_discover(client, @mac_a, port)
+        _offer = recv_packet(client)
+
+        send_discover(client, @mac_b, port)
+        refute_packet(client)
+        assert eventually(fn -> DynamicSupervisor.count_children(sup).active <= 1 end)
+      end)
+
+    assert log =~ "pool_exhausted"
+    refute log =~ "terminating"
+
+    :gen_udp.close(client)
+  end
+
+  test "a packet with an out-of-range hlen does not crash the listener", %{port: port} do
+    client = open_client()
+
+    bad =
+      Packet.serialize(%{
+        op: 1, htype: 1, hlen: 255, hops: 0,
+        xid: 1, secs: 0, flags: 0,
+        ciaddr: {0, 0, 0, 0}, yiaddr: {0, 0, 0, 0},
+        siaddr: {0, 0, 0, 0}, giaddr: {0, 0, 0, 0},
+        chaddr: padded_chaddr(@mac_a),
+        sname: "", file: "",
+        options: [{53, 1}]
+      })
+
+    :gen_udp.send(client, {127, 0, 0, 1}, port, bad)
+    Process.sleep(50)
+
+    other_client = open_client()
+    xid = send_discover(other_client, @mac_b, port)
+    offer = recv_packet(other_client)
+    assert offer.xid == xid
+
+    :gen_udp.close(client)
+    :gen_udp.close(other_client)
+  end
 
   test "malformed packet is ignored and listener keeps running", %{port: port} do
     client = open_client()
@@ -356,10 +532,10 @@ defmodule Shatter.Network.IntegrationTest do
     xid_b = send_discover(client_b, @mac_b, port)
     offer_b = recv_packet(client_b)
 
-    # Look up handler_a by its xid in the registry — stable and unambiguous.
+    # Look up handler_a by its {xid, chaddr} key in the registry — stable and unambiguous.
     handler_a_pid =
       Enum.reduce_while(1..30, nil, fn _, _ ->
-        case Registry.lookup(reg, xid_a) do
+        case Registry.lookup(reg, {xid_a, @mac_a}) do
           [{pid, _}] when is_pid(pid) -> {:halt, pid}
           _ -> Process.sleep(10); {:cont, nil}
         end
