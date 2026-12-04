@@ -165,6 +165,9 @@ defmodule Shatter.Store do
   end
 
   defp ensure_schema_copy(:disc_copies) do
+    # Mnesia creates its directory, but not missing parents of it.
+    File.mkdir_p!(:mnesia.system_info(:directory))
+
     case :mnesia.change_table_copy_type(:schema, node(), :disc_copies) do
       {:atomic, :ok} -> :ok
       {:aborted, {:already_exists, :schema, _node, :disc_copies}} -> :ok

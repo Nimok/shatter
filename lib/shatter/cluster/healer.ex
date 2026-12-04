@@ -151,16 +151,24 @@ defmodule Shatter.Cluster.Healer do
 
     Logger.warning("Cluster: this node was on the minority side of a partition; reloading the tables from #{inspect(masters)}")
 
-    :ok = :mnesia.set_master_nodes(masters)
-    :stopped = :mnesia.stop()
-    :ok = :mnesia.start()
-    subscribe()
-    Store.await_tables()
-    :ok = :mnesia.set_master_nodes([])
-    flush_inconsistency_events()
+    try do
+      :ok = :mnesia.set_master_nodes(masters)
+      :stopped = :mnesia.stop()
+      :ok = :mnesia.start()
+      Store.await_tables()
+      Telemetry.partition_healed(masters)
+      Logger.info("Cluster: tables reloaded from #{inspect(masters)}; Mnesia status #{Store.mnesia_status()}")
+    catch
+      kind, reason ->
+        Logger.error("Cluster: reloading the tables failed, will retry: #{Exception.format(kind, reason, __STACKTRACE__)}")
+    after
+      # Whatever happened, leave Mnesia running and loading normally again.
+      :mnesia.start()
+      :mnesia.set_master_nodes([])
+      subscribe()
+      flush_inconsistency_events()
+    end
 
-    Telemetry.partition_healed(masters)
-    Logger.info("Cluster: tables reloaded from #{inspect(masters)}; Mnesia status #{Store.mnesia_status()}")
     track(%{state | status: :stopped})
   end
 
