@@ -27,7 +27,7 @@ defmodule Shatter.API.Router do
   post "/pools" do
     with {:ok, params} <- read_json_object(conn),
          {:ok, pool} <- PoolParams.to_pool(params, generate_id()),
-         :ok <- Store.insert_pool(pool) do
+         :ok <- Store.insert_new_pool(pool) do
       json(conn, 201, JSON.pool(pool))
     else
       {:error, :unsupported_media_type} -> error(conn, 415, "content-type must be application/json")
@@ -35,6 +35,7 @@ defmodule Shatter.API.Router do
       {:error, :too_large} -> error(conn, 413, "request body is too large")
       {:error, :not_an_object} -> error(conn, 422, "request body must be a JSON object")
       {:error, errors} when is_map(errors) -> json(conn, 422, %{error: "invalid pool", details: errors})
+      {:error, {:conflict, message}} -> json(conn, 409, %{error: "pool conflict", details: message})
       {:error, reason} -> storage_error(conn, reason)
     end
   end
