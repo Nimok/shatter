@@ -3,6 +3,8 @@ defmodule Shatter.Store do
 
   use GenServer
 
+  require Logger
+
   import Bitwise, only: [&&&: 2]
 
   alias Shatter.{Lease, Pool}
@@ -78,13 +80,40 @@ defmodule Shatter.Store do
 
   defp migrate_table(_name, _opts), do: :ok
 
+  # ── Transactions ───────────────────────────────────────────────────────────
+
+  @doc """
+  Runs `fun` in a Mnesia transaction: `{:ok, result}` or `{:error, reason}`.
+
+  Every transaction in Shatter (here and in `Shatter.Allocator`) goes through
+  this function, so quorum loss is detected in one place: when Mnesia aborts
+  with `{:no_majority, table}` (a table with `majority` set whose replicas this
+  node cannot reach a majority of), it logs a warning and emits
+  `[:shatter, :partition, :quorum_lost]` before returning the error.
+  """
+  @spec transaction((-> result)) :: {:ok, result} | {:error, term()} when result: term()
+  def transaction(fun) do
+    case :mnesia.transaction(fun) do
+      {:atomic, result} ->
+        {:ok, result}
+
+      {:aborted, {:no_majority, table} = reason} ->
+        Logger.warning("Mnesia: quorum lost, no majority for table #{inspect(table)}; transaction aborted")
+        Shatter.Telemetry.quorum_lost()
+        {:error, reason}
+
+      {:aborted, reason} ->
+        {:error, reason}
+    end
+  end
+
   # ── Lease API ──────────────────────────────────────────────────────────────
 
   @spec insert_lease(Lease.t()) :: :ok | {:error, term()}
   def insert_lease(%Lease{} = lease) do
-    case :mnesia.transaction(fn -> :mnesia.write(lease_to_record(lease)) end) do
-      {:atomic, :ok} -> :ok
-      {:aborted, reason} -> {:error, reason}
+    case txn(fn -> :mnesia.write(lease_to_record(lease)) end) do
+      {:ok, :ok} -> :ok
+      {:error, reason} -> {:error, reason}
     end
   end
 
@@ -102,9 +131,9 @@ defmodule Shatter.Store do
 
   @spec delete_lease(:inet.ip4_address()) :: :ok | {:error, term()}
   def delete_lease(ip) do
-    case :mnesia.transaction(fn -> :mnesia.delete(:leases, ip, :write) end) do
-      {:atomic, :ok} -> :ok
-      {:aborted, reason} -> {:error, reason}
+    case txn(fn -> :mnesia.delete(:leases, ip, :write) end) do
+      {:ok, :ok} -> :ok
+      {:error, reason} -> {:error, reason}
     end
   end
 
@@ -156,9 +185,9 @@ defmodule Shatter.Store do
 
   @spec insert_pool(Pool.t()) :: :ok | {:error, term()}
   def insert_pool(%Pool{} = pool) do
-    case :mnesia.transaction(fn -> :mnesia.write(pool_to_record(pool)) end) do
-      {:atomic, :ok} -> :ok
-      {:aborted, reason} -> {:error, reason}
+    case txn(fn -> :mnesia.write(pool_to_record(pool)) end) do
+      {:ok, :ok} -> :ok
+      {:error, reason} -> {:error, reason}
     end
   end
 
@@ -173,9 +202,9 @@ defmodule Shatter.Store do
 
   @spec delete_pool(term()) :: :ok | {:error, term()}
   def delete_pool(id) do
-    case :mnesia.transaction(fn -> :mnesia.delete(:pools, id, :write) end) do
-      {:atomic, :ok} -> :ok
-      {:aborted, reason} -> {:error, reason}
+    case txn(fn -> :mnesia.delete(:pools, id, :write) end) do
+      {:ok, :ok} -> :ok
+      {:error, reason} -> {:error, reason}
     end
   end
 
@@ -236,12 +265,7 @@ defmodule Shatter.Store do
 
   # ── Helpers ────────────────────────────────────────────────────────────────
 
-  defp txn(fun) do
-    case :mnesia.transaction(fun) do
-      {:atomic, result} -> {:ok, result}
-      {:aborted, reason} -> {:error, reason}
-    end
-  end
+  defp txn(fun), do: transaction(fun)
 
   defp lease_to_record(%Lease{} = l) do
     {:leases, l.ip, l.mac, l.expires_at, l.state, l.hostname, l.client_id, l.requested_options, l.granted_by_node}

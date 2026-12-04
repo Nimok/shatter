@@ -10,13 +10,15 @@ defmodule Shatter.LeaseReaper do
   The next sweep is scheduled only after the current one finishes, so a slow
   sweep never stacks up. A failed (aborted) sweep is logged as a warning and
   retried at the next interval.
+
+  Each deleted lease emits `[:shatter, :lease, :expired]` (see `Shatter.Telemetry`).
   """
 
   use GenServer
 
   require Logger
 
-  alias Shatter.{Lease, Store}
+  alias Shatter.{Lease, Store, Telemetry}
 
   @default_interval_ms 60_000
 
@@ -60,7 +62,9 @@ defmodule Shatter.LeaseReaper do
 
   defp do_sweep(%{delete_fun: delete_fun}) do
     case delete_fun.(DateTime.utc_now()) do
-      {:ok, _deleted} = ok ->
+      {:ok, deleted} = ok ->
+        Enum.each(deleted, &Telemetry.lease_expired/1)
+        if deleted != [], do: Logger.debug("LeaseReaper: reclaimed #{length(deleted)} lease(s)")
         ok
 
       {:error, reason} = error ->

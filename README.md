@@ -9,6 +9,7 @@ Built as a reference implementation for learning how BEAM primitives map to dist
 ```
 Shatter.Application
 ├── Shatter.Cluster          — libcluster node discovery
+├── Shatter.Cluster.NodeMonitor — logs node join/leave, emits cluster telemetry
 ├── Shatter.Store            — Mnesia abstraction (leases + pools tables)
 ├── Shatter.NetworkSupervisor
 │   └── Shatter.Network.Listener   — UDP socket on port 67
@@ -69,6 +70,23 @@ config :shatter, Shatter.LeaseReaper, interval_ms: 60_000
 ```
 
 `Shatter.LeaseReaper.sweep/1` runs a sweep on demand and returns `{:ok, deleted_leases}`.
+
+### Telemetry and logging
+
+Shatter emits these [`:telemetry`](https://hexdocs.pm/telemetry) events. Every event has the measurements `%{count: 1}`; `ip` is an IPv4 tuple and `mac` the raw hardware-address binary, as on `Shatter.Lease`. `Shatter.Telemetry` documents each event and `Shatter.Telemetry.events/0` lists them.
+
+| Event | Metadata | Fires when |
+|-------|----------|------------|
+| `[:shatter, :lease, :offered]` | `ip, mac, node` | An address is chosen for a DHCPOFFER |
+| `[:shatter, :lease, :granted]` | `ip, mac, node` | A lease is bound and ACKed: the REQUEST after an offer, or a renewal / rebind / INIT-REBOOT |
+| `[:shatter, :lease, :released]` | `ip, mac` | A client releases its address (DHCPRELEASE) |
+| `[:shatter, :lease, :declined]` | `ip, mac` | A client declines its address (DHCPDECLINE) |
+| `[:shatter, :lease, :expired]` | `ip, mac` | The lease reaper deletes a lease record (once per record, released ones included) |
+| `[:shatter, :lease, :allocation_failed]` | `mac, reason` | Allocating, binding or renewing fails: `:pool_exhausted`, `:taken`, `:not_found`, or a Mnesia abort reason such as `{:no_majority, :leases}` |
+| `[:shatter, :cluster, :node_up]` / `:node_down` | `node` | A node connects to / disconnects from this one |
+| `[:shatter, :partition, :quorum_lost]` | none | A Mnesia transaction aborts with `{:no_majority, table}` (a warning is logged too) |
+
+Log lines carry structured Logger metadata, printed by the console formatter configured in `config/config.exs`: `node` on every line, `mac` (`aa:bb:cc:dd:ee:ff`) and `ip` (once known) on every line of a DHCP exchange, and `peer` on cluster join/leave lines. At `:info` level an exchange logs `OFFER sent`, `ACK sent`, `NAK sent`, RELEASE and INFORM; DECLINE is a warning. `:debug` adds the received message, pool, xid and lease end.
 
 ## Testing
 

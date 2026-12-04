@@ -13,9 +13,14 @@ defmodule Shatter.Allocator do
       duration of its pool. `mac` is the client that declined it.
 
   `:expired` records, and any record past `expires_at`, hold nothing.
+
+  Every successful call emits a `Shatter.Telemetry` lease event (`:offered`,
+  `:granted`, `:released`, `:declined`), and an error from `allocate/3`,
+  `bind/4` or `renew/4` emits `:allocation_failed`. Transactions run through
+  `Shatter.Store.transaction/1`, which reports quorum loss.
   """
 
-  alias Shatter.{Lease, Pool}
+  alias Shatter.{Lease, Pool, Store, Telemetry}
 
   @typedoc "Client details recorded on the lease when present (options 12 and 61)."
   @type client_opts :: [hostname: binary() | nil, client_id: binary() | nil]
@@ -52,6 +57,7 @@ defmodule Shatter.Allocator do
           })
       end
     end)
+    |> report(mac, &Telemetry.lease_offered/1)
   end
 
   @doc """
@@ -63,7 +69,7 @@ defmodule Shatter.Allocator do
   """
   @spec bind(binary(), :inet.ip4_address(), Pool.t(), client_opts()) ::
           {:ok, Lease.t()} | {:error, :taken} | {:error, term()}
-  def bind(mac, ip, %Pool{} = pool, opts \\ []), do: claim(mac, ip, pool, opts, false)
+  def bind(mac, ip, %Pool{} = pool, opts \\ []), do: mac |> claim(ip, pool, opts, false) |> report(mac, &Telemetry.lease_granted/1)
 
   @doc """
   Extends this MAC's lease on `ip` (RENEWING, REBINDING, INIT-REBOOT).
@@ -75,7 +81,7 @@ defmodule Shatter.Allocator do
   """
   @spec renew(binary(), :inet.ip4_address(), Pool.t(), client_opts()) ::
           {:ok, Lease.t()} | {:error, :taken | :not_found} | {:error, term()}
-  def renew(mac, ip, %Pool{} = pool, opts \\ []), do: claim(mac, ip, pool, opts, true)
+  def renew(mac, ip, %Pool{} = pool, opts \\ []), do: mac |> claim(ip, pool, opts, true) |> report(mac, &Telemetry.lease_granted/1)
 
   @doc """
   DHCPRELEASE: marks this MAC's lease on `ip` `:expired`, which frees the
@@ -89,6 +95,7 @@ defmodule Shatter.Allocator do
         _ -> :mnesia.abort(:not_found)
       end
     end)
+    |> on_ok(&Telemetry.lease_released/1)
   end
 
   @doc """
@@ -109,6 +116,7 @@ defmodule Shatter.Allocator do
           :mnesia.abort(:not_found)
       end
     end)
+    |> on_ok(&Telemetry.lease_declined/1)
   end
 
   # ── Private ────────────────────────────────────────────────────────────────
@@ -191,12 +199,26 @@ defmodule Shatter.Allocator do
     state in [:offered, :bound, :declined] and DateTime.compare(expires_at, now) == :gt
   end
 
-  defp transaction(fun) do
-    case :mnesia.transaction(fun) do
-      {:atomic, lease} -> {:ok, lease}
-      {:aborted, reason} -> {:error, reason}
-    end
+  defp transaction(fun), do: Store.transaction(fun)
+
+  # Telemetry for a call that gives the client an address: the success event,
+  # or :allocation_failed.
+  defp report({:ok, lease} = result, _mac, on_success) do
+    on_success.(lease)
+    result
   end
+
+  defp report({:error, reason} = result, mac, _on_success) do
+    Telemetry.allocation_failed(mac, reason)
+    result
+  end
+
+  defp on_ok({:ok, lease} = result, fun) do
+    fun.(lease)
+    result
+  end
+
+  defp on_ok(result, _fun), do: result
 
   defp read(ip) do
     case :mnesia.read(:leases, ip) do
