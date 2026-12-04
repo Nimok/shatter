@@ -136,12 +136,112 @@ Afterwards the runner fails if the server log contains any crash report.
 
 ## HTTP API
 
-> **Not yet implemented.** `Shatter.APISupervisor` and `Shatter.API.Router` are part of the supervision tree but the router currently returns 404 for all paths. The planned endpoints are:
+A JSON API for managing pools and inspecting leases, served by Bandit on the `:http_port` config key (default `4000`; `0` in tests picks a free port). Pools are stored in Mnesia, so a pool created on one node is used by every node in the cluster.
 
-| Method | Path | Description |
-|--------|------|-------------|
-| `POST` | `/pools` | Create an IP pool |
-| `DELETE` | `/pools/:id` | Delete a pool |
-| `GET` | `/pools` | List all pools |
-| `GET` | `/leases` | List all active leases |
-| `GET` | `/status` | Cluster membership and pool utilization |
+| Method | Path | Success | Description |
+|--------|------|---------|-------------|
+| `POST` | `/pools` | `201` | Create an IP pool |
+| `GET` | `/pools` | `200` | List all pools |
+| `DELETE` | `/pools/:id` | `204` | Delete a pool (`404` if it does not exist) |
+| `GET` | `/leases` | `200` | List active leases |
+| `GET` | `/status` | | Cluster membership and pool utilization (not yet implemented, #12) |
+
+IP addresses are dotted-quad strings everywhere. Errors have a JSON body with an `error` message; unknown routes return `404 {"error": "not found"}`. If Mnesia cannot complete a transaction (for example, no quorum), the API returns `503 {"error": "storage unavailable"}`.
+
+### Create a pool
+
+```bash
+curl -i -X POST localhost:4000/pools \
+  -H 'content-type: application/json' \
+  -d '{
+    "range_start": "10.0.0.100",
+    "range_end": "10.0.0.110",
+    "subnet_mask": "255.255.255.0",
+    "gateway": "10.0.0.1",
+    "dns_servers": ["1.1.1.1", "8.8.8.8"],
+    "lease_duration_seconds": 3600,
+    "local": true
+  }'
+```
+
+```
+HTTP/1.1 201 Created
+content-type: application/json; charset=utf-8
+
+{"id":"70e5ffba6df8163a","range_start":"10.0.0.100","range_end":"10.0.0.110","subnet_mask":"255.255.255.0",
+ "gateway":"10.0.0.1","dns_servers":["1.1.1.1","8.8.8.8"],"lease_duration_seconds":3600,"local":true}
+```
+
+All fields are required except `local`. `local` defaults to `false`. A `local: true` pool serves clients on the server's own link (no relay). A `local: false` pool serves relayed clients whose relay address (`giaddr`) falls in its subnet. The server generates the `id`.
+
+The server rejects a body with:
+
+| Status | When |
+|--------|------|
+| `415` | `content-type` is missing or is not `application/json` |
+| `400` | the body is not valid JSON |
+| `413` | the body is larger than 64 KiB |
+| `422` | the body is valid JSON but not an object, or the pool is invalid |
+
+An invalid pool returns every problem at once, keyed by field:
+
+```bash
+curl -s -X POST localhost:4000/pools -H 'content-type: application/json' \
+  -d '{"range_start":"10.0.0.200","range_end":"10.0.0.110","subnet_mask":"255.0.255.0",
+       "gateway":"10.0.0.999","dns_servers":[],"lease_duration_seconds":0,"extra":1}'
+```
+
+```json
+{"error":"invalid pool","details":{
+  "dns_servers":"must be a non-empty list of IPv4 address strings",
+  "extra":"is not a known field",
+  "gateway":"must be a dotted-quad IPv4 address string",
+  "lease_duration_seconds":"must be a positive integer",
+  "subnet_mask":"must be a contiguous, non-zero subnet mask"}}
+```
+
+Validation rules:
+
+- A missing required field returns `is required`. Unknown fields are rejected.
+- `range_start`, `range_end`, `subnet_mask` and `gateway` must be dotted-quad IPv4 strings.
+- `subnet_mask` must be contiguous and non-zero, for example `255.255.255.0` (not `255.0.255.0`).
+- `range_start` must not be greater than `range_end`.
+- `range_start` and `range_end` must both be in the gateway's subnet.
+- `dns_servers` must be a non-empty list of IPv4 strings.
+- `lease_duration_seconds` must be a positive integer.
+- `local`, if present, must be a boolean.
+
+The server checks the range rules only after the individual fields are valid.
+
+### List pools
+
+```bash
+curl -s localhost:4000/pools
+```
+
+```json
+[{"id":"70e5ffba6df8163a","range_start":"10.0.0.100","range_end":"10.0.0.110","subnet_mask":"255.255.255.0",
+  "gateway":"10.0.0.1","dns_servers":["1.1.1.1","8.8.8.8"],"lease_duration_seconds":3600,"local":true}]
+```
+
+### Delete a pool
+
+```bash
+curl -i -X DELETE localhost:4000/pools/70e5ffba6df8163a   # 204 No Content
+curl -s -X DELETE localhost:4000/pools/70e5ffba6df8163a   # 404 {"error":"pool not found"}
+```
+
+Pools seeded from code with atom ids (such as `:manual_pool` in the IEx example above) are addressed by their string form, for example `DELETE /pools/manual_pool`. Deleting a pool does not reclaim its leases: they stay in place until they expire.
+
+### List active leases
+
+```bash
+curl -s localhost:4000/leases
+```
+
+```json
+[{"ip":"10.0.0.100","mac":"02:00:00:00:00:01","expires_at":"2026-12-04T12:32:52.290824Z","state":"bound",
+  "hostname":null,"client_id":null,"granted_by_node":"shatter@127.0.0.1"}]
+```
+
+Only active leases are listed: those in state `offered` or `bound` whose `expires_at` (ISO 8601, UTC) is still in the future. `mac` is colon-separated lowercase hex. `client_id` is lowercase hex, or `null`. `granted_by_node` is the name of the node that handed out the lease.
