@@ -47,7 +47,13 @@ if config_env() != :test do
   topologies =
     case strategy do
       "gossip" ->
-        [shatter: [strategy: Cluster.Strategy.Gossip]]
+        gossip =
+          case System.get_env("SHATTER_GOSSIP_IF") do
+            nil -> []
+            ip -> [multicast_if: String.trim(ip)]
+          end
+
+        [shatter: [strategy: Cluster.Strategy.Gossip, config: gossip]]
 
       "epmd" when hosts != [] ->
         # timeout: retry the connections every 5 s, so nodes find each other

@@ -79,6 +79,22 @@ defmodule Shatter.Cluster.ClusterTest do
     assert call(n3, OnPeer, :table_info, [:majority]) == %{leases: true, pools: true}
   end
 
+  test "a fresh node can join while a member of the cluster is down", ctx do
+    [n1, _n2, n3] = start_cluster(ctx, [:n1, :n2, :n3])
+    assert call(n1, OnPeer, :insert_pool, []) == :ok
+    Peer.stop(n3)
+    eventually(fn -> length(call(n1, :mnesia, :system_info, [:running_db_nodes])) == 2 end)
+
+    n4 = Peer.start(ctx.prefix, :n4, ctx.base)
+    on_exit(fn -> Peer.stop(n4) end)
+    call(n4, OnPeer, :connect, [[n1.node]])
+    Peer.start_app(n4)
+
+    assert n4.node in call(n1, :mnesia, :table_info, [:leases, :disc_copies])
+    assert call(n4, Shatter.Store, :mnesia_status, []) == :running
+    assert {:ok, _} = call(n4, OnPeer, :allocate, ["mac-n4"])
+  end
+
   test "a minority node cannot allocate, and after the partition heals it reloads from the majority and serves again",
        ctx do
     [n1, n2, n3] = start_cluster(ctx, [:n1, :n2, :n3])
