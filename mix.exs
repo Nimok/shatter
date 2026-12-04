@@ -25,6 +25,7 @@ defmodule Shatter.MixProject do
       {:libcluster, "~> 3.3"},
       {:bandit, "~> 1.0"},
       {:plug, "~> 1.16"},
+      {:jason, "~> 1.4"},
       {:telemetry, "~> 1.0"}
     ]
   end

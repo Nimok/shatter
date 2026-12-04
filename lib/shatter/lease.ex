@@ -21,4 +21,11 @@ defmodule Shatter.Lease do
       {:error, :invalid_transition}
     end
   end
+
+  # `expires_at` is the source of truth for whether a lease still holds its IP;
+  # the `:expired` state is only an explicit marker on top of that.
+  @spec active?(t(), DateTime.t()) :: boolean()
+  def active?(%__MODULE__{state: state, expires_at: expires_at}, now) do
+    state in [:offered, :bound] and DateTime.compare(expires_at, now) == :gt
+  end
 end
