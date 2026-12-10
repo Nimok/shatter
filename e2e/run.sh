@@ -12,17 +12,31 @@
 #   4. e2e/probe.py        hand-written client: wire format + edge cases
 # Then the server log is checked for crashes.
 #
-# Env: DOCKER (docker binary, default "docker"), KEEP=1 (leave the server
-# running afterwards for poking at; remove with `docker rm -f shatter-e2e-server`).
-# Compiled deps are cached in the docker volumes shatter-e2e-deps and
-# shatter-e2e-build; `docker volume rm` them to force a clean build.
+# Several runs (and e2e/cluster.sh runs) can go at once: each claims a slot
+# n (e2e/slots.sh) and uses the network 10.77.n.0/24 and names with "-n" in
+# them; slot 0 has no suffix (shatter-e2e, shatter-e2e-server). It waits while
+# e2e/load.sh runs.
+#
+# Env: DOCKER (docker binary, default "docker"), E2E_SLOT (force a slot),
+# KEEP=1 (leave the server running afterwards for poking at; the slot stays
+# taken while it runs, until you `docker rm -f` it). Compiled deps are cached in the docker
+# volumes shatter-e2e[-n]-deps and shatter-e2e[-n]-build; `docker volume rm`
+# them to force a clean build. A new slot's volumes start as a copy of slot 0's.
 set -uo pipefail
 
 D="${DOCKER:-docker}"
 E2E="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$E2E/.." && pwd)"
-NET=shatter-e2e
-SERVER=shatter-e2e-server
+. "$E2E/slots.sh"
+e2e_claim_slot
+SFX=; [ "$SLOT" = 0 ] || SFX="-$SLOT"
+NET=shatter-e2e$SFX
+SERVER=shatter-e2e$SFX-server
+DEPS=shatter-e2e$SFX-deps
+BUILD=shatter-e2e$SFX-build
+LABEL="$E2E_LABEL=$SLOT"
+# The network's first three octets: server .2, gateway .1, pools in e2e/pools.json.
+PREFIX=10.77.$SLOT
 ELIXIR=elixir:1.19
 BUSYBOX=busybox:1.36
 PYTHON=python:3.12-slim
@@ -35,24 +49,32 @@ bad()  { echo "FAIL $*"; fail=$((fail + 1)); }
 known(){ echo "GAP  $*"; gap=$((gap + 1)); }
 
 cleanup() {
-  [ "${KEEP:-0}" = 1 ] && { echo "KEEP=1: server left running as $SERVER on $NET"; return; }
+  if [ "${KEEP:-0}" = 1 ] && [ -n "$($D ps -q --filter "label=$LABEL" 2>/dev/null)" ]; then
+    e2e_keep
+    echo "KEEP=1: server left running as $SERVER on $NET; slot $SLOT stays taken while it runs (docker rm -f $SERVER)"
+    return
+  fi
+  e2e_remove_slot
   $D rm -f "$SERVER" >/dev/null 2>&1
   $D network rm "$NET" >/dev/null 2>&1
 }
-trap cleanup EXIT
+trap 'cleanup; e2e_release' EXIT
 
+e2e_remove_slot
 $D rm -f "$SERVER" >/dev/null 2>&1
 $D network rm "$NET" >/dev/null 2>&1
 for image in $ELIXIR $BUSYBOX $PYTHON $NMAP $CURL; do
   $D image inspect "$image" >/dev/null 2>&1 || $D pull -q "$image" >/dev/null || { echo "cannot pull $image"; exit 2; }
 done
-$D network create --subnet 10.77.0.0/24 --ip-range 10.77.0.0/26 --gateway 10.77.0.1 "$NET" >/dev/null || exit 2
+$D network create --label "$LABEL" --subnet "$PREFIX.0/24" --ip-range "$PREFIX.0/26" --gateway "$PREFIX.1" "$NET" >/dev/null || exit 2
+e2e_seed_volume shatter-e2e-deps "$DEPS" "$ELIXIR"
+e2e_seed_volume shatter-e2e-build "$BUILD" "$ELIXIR"
 
 # ── Server ───────────────────────────────────────────────────────────────────
 # A copy of the working tree (uncommitted changes included), never the host's
 # _build/deps, with e2e/server_config.exs as its dev config.
-$D run -d --name "$SERVER" --network "$NET" --ip 10.77.0.2 \
-  -v "$REPO":/src:ro -v shatter-e2e-deps:/work/deps -v shatter-e2e-build:/work/_build "$ELIXIR" bash -c '
+$D run -d --name "$SERVER" --label "$LABEL" --network "$NET" --ip "$PREFIX.2" \
+  -v "$REPO":/src:ro -v "$DEPS":/work/deps -v "$BUILD":/work/_build "$ELIXIR" bash -c '
     set -e
     tar -C /src --exclude=./_build --exclude=./deps --exclude=./.claude -cf - . | tar -C /work -xf -
     cp /work/e2e/server_config.exs /work/config/dev.exs
@@ -63,23 +85,23 @@ $D run -d --name "$SERVER" --network "$NET" --ip 10.77.0.2 \
 
 # Talk to the HTTP API from another container on the network, like an operator would.
 # Prints the response body, a newline, then the 3-digit status code.
-api() { $D run --rm --network "$NET" "$CURL" -s -w '\n%{http_code}' "$@" "http://10.77.0.2:4000${API_PATH}"; }
+api() { $D run --rm --init --label "$LABEL" --network "$NET" "$CURL" -s -w '\n%{http_code}' "$@" "http://$PREFIX.2:4000${API_PATH}"; }
 
 for _ in $(seq 1 300); do
   $D exec "$SERVER" curl -sf -o /dev/null localhost:4000/status 2>/dev/null && break
-  $D ps -q --filter "name=$SERVER" | grep -q . || break
+  [ -n "$($D ps -q --filter "name=$SERVER" 2>/dev/null)" ] || break
   sleep 1
 done
 if ! $D exec "$SERVER" curl -sf -o /dev/null localhost:4000/status 2>/dev/null; then
   echo "server did not come up:"; $D logs "$SERVER" 2>&1 | tail -40; exit 2
 fi
 
-# Pools are created through the HTTP API (e2e/pools.json), so DHCP below also
-# proves that API-created pools are served.
+# Pools are created through the HTTP API (e2e/pools.json, with this slot's
+# prefix for "NET"), so DHCP below also proves that API-created pools are served.
 echo; echo "== 0. HTTP API: create the pools"
 n=$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))))' "$E2E/pools.json")
 for i in $(seq 0 $((n - 1))); do
-  body=$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1]))[int(sys.argv[2])]))' "$E2E/pools.json" "$i")
+  body=$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1]))[int(sys.argv[2])]).replace("NET.", sys.argv[3] + "."))' "$E2E/pools.json" "$i" "$PREFIX")
   out=$(API_PATH=/pools api -X POST -H 'content-type: application/json' -d "$body")
   echo "   POST /pools -> $out"
   if [ "${out: -3}" = 201 ]; then ok "POST /pools created pool $((i + 1)) of $n"; else bad "POST /pools returned ${out: -3}"; exit 1; fi
@@ -90,14 +112,14 @@ if [ "${out: -3}" = 200 ] && [ "$(echo "${out%???}" | python3 -c 'import json,sy
 else
   bad "GET /pools: $out"
 fi
-echo "server up on 10.77.0.2:67"
+echo "server up on $PREFIX.2:67"
 
 # ── 1. udhcpc: one lease ─────────────────────────────────────────────────────
 echo; echo "== 1. busybox udhcpc: one full DORA"
-out=$($D run --rm --network "$NET" --cap-add NET_ADMIN -v "$E2E":/e2e:ro "$BUSYBOX" \
+out=$($D run --rm --init --label "$LABEL" --network "$NET" --cap-add NET_ADMIN -v "$E2E":/e2e:ro "$BUSYBOX" \
   udhcpc -i eth0 -f -q -n -t 3 -T 2 -s /e2e/udhcpc-hook.sh 2>&1)
 echo "$out" | sed 's/^/   /'
-if echo "$out" | grep -q "udhcpc-hook: bound ip=10.77.0.1[01][0-9] mask=255.255.255.0 router=10.77.0.1 dns=1.1.1.1 8.8.8.8 lease=30 serverid=10.77.0.2"; then
+if echo "$out" | grep -q "udhcpc-hook: bound ip=$PREFIX.1[01][0-9] mask=255.255.255.0 router=$PREFIX.1 dns=1.1.1.1 8.8.8.8 lease=30 serverid=$PREFIX.2"; then
   ok "udhcpc obtained a lease with the expected mask, router, DNS, lease time and server id"
 else
   bad "udhcpc did not obtain the expected lease"
@@ -105,10 +127,10 @@ fi
 
 # ── 2. nmap ──────────────────────────────────────────────────────────────────
 echo; echo "== 2. nmap broadcast-dhcp-discover"
-out=$($D run --rm --network "$NET" --cap-add NET_ADMIN --cap-add NET_RAW "$NMAP" \
+out=$($D run --rm --init --label "$LABEL" --network "$NET" --cap-add NET_ADMIN --cap-add NET_RAW "$NMAP" \
   -e eth0 --script broadcast-dhcp-discover --script-args broadcast-dhcp-discover.timeout=5 2>&1)
 echo "$out" | grep "^|" | sed 's/^/   /'
-if echo "$out" | grep -q "DHCP Message Type: DHCPOFFER" && echo "$out" | grep -q "Server Identifier: 10.77.0.2" \
+if echo "$out" | grep -q "DHCP Message Type: DHCPOFFER" && echo "$out" | grep -q "Server Identifier: $PREFIX.2" \
    && echo "$out" | grep -q "IP Address Lease Time: 30s"; then
   ok "nmap decoded a DHCPOFFER with server id and lease time"
 else
@@ -118,10 +140,10 @@ fi
 # ── 3. udhcpc over several lease periods ─────────────────────────────────────
 # Runs before the probe: the probe ends by filling the pool, which would starve it.
 echo; echo "== 3. busybox udhcpc for 70 s against 30 s leases"
-out=$($D run --rm --network "$NET" --cap-add NET_ADMIN -v "$E2E":/e2e:ro "$BUSYBOX" \
+out=$($D run --rm --init --label "$LABEL" --network "$NET" --cap-add NET_ADMIN -v "$E2E":/e2e:ro "$BUSYBOX" \
   timeout 70 udhcpc -i eth0 -f -t 3 -T 2 -A 2 -s /e2e/udhcpc-hook.sh 2>&1)
 echo "$out" | grep -v "^udhcpc-hook" | sed 's/^/   /'
-obtained=$(echo "$out" | grep -c "obtained from 10.77.0.2")
+obtained=$(echo "$out" | grep -c "obtained from $PREFIX.2")
 if echo "$out" | grep -q "leasefail"; then
   bad "udhcpc failed to get a lease after losing one (leasefail)"
 elif [ "$obtained" -ge 2 ]; then
@@ -142,7 +164,7 @@ fi
 echo; echo "== 4. e2e/probe.py: wire format and edge cases"
 # The probe sits on the local pool's last address so it can lease its own IP
 # and receive the server's unicast replies to ciaddr (see ME in probe.py).
-out=$($D run --rm --network "$NET" --ip 10.77.0.119 -e ME=10.77.0.119 -v "$E2E":/e2e:ro "$PYTHON" \
+out=$($D run --rm --init --label "$LABEL" --network "$NET" --ip "$PREFIX.119" -e ME="$PREFIX.119" -e NET="$PREFIX" -v "$E2E":/e2e:ro "$PYTHON" \
   python -I /e2e/probe.py 2>&1)
 status=$?
 echo "$out" | sed 's/^/   /'

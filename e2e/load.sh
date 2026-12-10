@@ -139,6 +139,11 @@ STEADY_NEW_RATE="${STEADY_NEW_RATE:-10}"
 MANY=4294967295
 case " $SCENARIOS " in *" ceiling "* | *" fill "* | *" steady "*) relays_used=1 ;; *) relays_used=0 ;; esac
 
+# One load test at a time: a second one is refused. It also waits for e2e/run.sh
+# and e2e/cluster.sh runs to finish, and they wait for it (e2e/slots.sh).
+. "$E2E/slots.sh"
+e2e_load_lock || exit 2
+
 fail=0
 mkdir -p "$OUT"
 
@@ -152,7 +157,7 @@ cleanup() {
   [ "$relays_used" = 1 ] && $D network rm "$RELAY_NET" >/dev/null 2>&1
   return 0
 }
-trap cleanup EXIT
+trap 'cleanup; e2e_release' EXIT
 trap 'exit 130' INT TERM
 
 # ── Setup ────────────────────────────────────────────────────────────────────
@@ -211,7 +216,7 @@ start_server() {
       exec mix run --no-halt e2e/load_sampler.exs' >/dev/null || return 1
   for _ in $(seq 1 300); do
     $D exec "$SERVER" curl -sf -o /dev/null localhost:4000/status 2>/dev/null && break
-    $D ps -q --filter "name=$SERVER" | grep -q . || break
+    [ -n "$($D ps -q --filter "name=$SERVER" 2>/dev/null)" ] || break
     sleep 1
   done
   if ! $D exec "$SERVER" curl -sf -o /dev/null localhost:4000/status 2>/dev/null; then

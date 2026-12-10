@@ -9,8 +9,8 @@ Exits 1 if anything FAILs. GAPs do not fail the run; when one is fixed it
 turns into a PASS, and its check should then become a hard `check`.
 
 Run through e2e/run.sh, which provides the network, the server and the pools
-(e2e/pools.json, created through POST /pools). The constants below must match
-those pools.
+(e2e/pools.json, created through POST /pools, with NET standing for the run's
+network prefix). The constants below must match those pools.
 """
 import os
 import random
@@ -20,16 +20,18 @@ import sys
 import threading
 import time
 
-SERVER = os.environ.get("SERVER", "10.77.0.2")
+# The first three octets of the run's /24 (10.77.<slot>, from run.sh).
+NET = os.environ.get("NET", "10.77.0")
+SERVER = os.environ.get("SERVER", f"{NET}.2")
 # The probe's own address. run.sh puts it inside the local pool (its last
 # address) so that the probe can lease it: the server answers a RENEWING /
 # REBINDING / INFORM client by unicast to ciaddr:68, and only an address that
 # is really configured on this container's interface gets that reply here.
 ME = os.environ["ME"]
-GATEWAY = "10.77.0.1"
+GATEWAY = f"{NET}.1"
 LEASE = 30
-LOCAL_RANGE = {f"10.77.0.{i}" for i in range(100, 120)}
-RELAY_RANGE = {f"10.77.0.{i}" for i in range(200, 210)}
+LOCAL_RANGE = {f"{NET}.{i}" for i in range(100, 120)}
+RELAY_RANGE = {f"{NET}.{i}" for i in range(200, 210)}
 MAGIC = b"\x63\x82\x53\x63"
 DISCOVER, OFFER, REQUEST, DECLINE, ACK, NAK, RELEASE, INFORM = 1, 2, 3, 4, 5, 6, 7, 8
 NAMES = {2: "OFFER", 5: "ACK", 6: "NAK"}
@@ -278,7 +280,7 @@ def s_other_server():
     offer = collect(client, xid, mac)
     if not check("Other-server REQUEST: OFFER received", offer):
         return
-    bcast(build(REQUEST, mac, xid, opts=[(50, ip(offer[0]["yiaddr"])), (54, ip("10.77.0.99"))]))
+    bcast(build(REQUEST, mac, xid, opts=[(50, ip(offer[0]["yiaddr"])), (54, ip(f"{NET}.99"))]))
     check("REQUEST naming another server gets no reply", not collect(client, xid, mac))
     # RFC 2131 §3.1 step 4: the client declined our offer, so it is withdrawn.
     other, xid2 = rmac(), nx()
@@ -298,7 +300,7 @@ def s_nak():
     offer = collect(client, xid, mac)
     if not check("NAK: OFFER received", offer):
         return
-    bcast(build(REQUEST, mac, xid, opts=[(50, ip("10.77.0.250")), (54, ip(SERVER))]))
+    bcast(build(REQUEST, mac, xid, opts=[(50, ip(f"{NET}.250")), (54, ip(SERVER))]))
     r = collect(client, xid, mac)
     check("REQUEST for a different IP gets a NAK",
           r and r[0]["type"] == NAK and r[0]["yiaddr"] == "0.0.0.0", NAMES.get(r[0]["type"]) if r else "no reply")
@@ -323,7 +325,7 @@ def s_relay():
         return
     check("Relayed OFFER comes from the relay pool, giaddr echoed",
           offer[0]["yiaddr"] in RELAY_RANGE and offer[0]["giaddr"] == ME, offer[0]["yiaddr"])
-    via_relay(build(REQUEST, mac, xid, giaddr=ME, hops=1, opts=[(50, ip("10.77.0.250")), (54, ip(SERVER))]))
+    via_relay(build(REQUEST, mac, xid, giaddr=ME, hops=1, opts=[(50, ip(f"{NET}.250")), (54, ip(SERVER))]))
     nak = collect(relay, xid, mac)
     check("Relayed NAK has the broadcast flag set",
           nak and nak[0]["type"] == NAK and nak[0]["flags"] & 0x8000, hex(nak[0]["flags"]) if nak else "no reply")
@@ -400,7 +402,7 @@ def s_init_reboot():
     r = collect(client, xid, stranger)
     check("INIT-REBOOT for an address on another subnet is NAKed", r and r[0]["type"] == NAK, reply_name(r))
     stranger, xid = rmac(), nx()
-    bcast(build(REQUEST, stranger, xid, opts=[(50, ip("10.77.0.5"))]))
+    bcast(build(REQUEST, stranger, xid, opts=[(50, ip(f"{NET}.5"))]))
     r = collect(client, xid, stranger)
     check("INIT-REBOOT for an address on our subnet but outside our range gets no reply (split scope)",
           not r, reply_name(r))
