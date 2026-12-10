@@ -19,7 +19,7 @@
 #
 # Env: DOCKER (docker binary, default "docker"), E2E_SLOT (force a slot),
 # KEEP=1 (leave the server running afterwards for poking at; the slot stays
-# taken until you `docker rm -f` it). Compiled deps are cached in the docker
+# taken while it runs, until you `docker rm -f` it). Compiled deps are cached in the docker
 # volumes shatter-e2e[-n]-deps and shatter-e2e[-n]-build; `docker volume rm`
 # them to force a clean build. A new slot's volumes start as a copy of slot 0's.
 #
@@ -72,9 +72,9 @@ save_results() {
 
 cleanup() {
   save_results "$1"
-  if [ "${KEEP:-0}" = 1 ] && $D ps -q --filter "label=$LABEL" | grep -q .; then
+  if [ "${KEEP:-0}" = 1 ] && [ -n "$($D ps -q --filter "label=$LABEL" 2>/dev/null)" ]; then
     e2e_keep
-    echo "KEEP=1: server left running as $SERVER on $NET; slot $SLOT stays taken until you docker rm -f $SERVER"
+    echo "KEEP=1: server left running as $SERVER on $NET; slot $SLOT stays taken while it runs (docker rm -f $SERVER)"
     return
   fi
   e2e_remove_slot
@@ -112,7 +112,7 @@ api() { $D run --rm --init --label "$LABEL" --network "$NET" "$CURL" -s -w '\n%{
 
 for _ in $(seq 1 300); do
   $D exec "$SERVER" curl -sf -o /dev/null localhost:4000/status 2>/dev/null && break
-  $D ps -q --filter "name=$SERVER" | grep -q . || break
+  [ -n "$($D ps -q --filter "name=$SERVER" 2>/dev/null)" ] || break
   sleep 1
 done
 if ! $D exec "$SERVER" curl -sf -o /dev/null localhost:4000/status 2>/dev/null; then

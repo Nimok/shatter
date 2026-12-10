@@ -28,8 +28,8 @@
 # while e2e/load.sh runs.
 #
 # Env: DOCKER (docker binary, default "docker"), E2E_SLOT (force a slot),
-# KEEP=1 (leave the containers running afterwards; the slot stays taken until
-# you `docker rm -f` them). Names, networks and volumes are distinct from
+# KEEP=1 (leave the containers running afterwards; the slot stays taken while
+# they run, until you `docker rm -f` them). Names, networks and volumes are distinct from
 # e2e/run.sh's, so the two scripts never clash. Compiled deps and the release
 # are cached in the volumes shatter-cluster[-n]-deps, shatter-cluster[-n]-build
 # and shatter-cluster[-n]-rel; `docker volume rm` them to force a clean build.
@@ -90,9 +90,9 @@ save_results() {
 
 cleanup() {
   save_results "$1"
-  if [ "${KEEP:-0}" = 1 ] && $D ps -q --filter "label=$LABEL" | grep -q .; then
+  if [ "${KEEP:-0}" = 1 ] && [ -n "$($D ps -q --filter "label=$LABEL" 2>/dev/null)" ]; then
     e2e_keep
-    echo "KEEP=1: containers left running ($P-n1..n3); slot $SLOT stays taken until you docker rm -f them"
+    echo "KEEP=1: containers left running ($P-n1..n3); slot $SLOT stays taken while they run (docker rm -f them)"
     return
   fi
   e2e_remove_slot

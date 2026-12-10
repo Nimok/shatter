@@ -196,7 +196,7 @@ start_server() {
       exec mix run --no-halt e2e/load_sampler.exs' >/dev/null || return 1
   for _ in $(seq 1 300); do
     $D exec "$SERVER" curl -sf -o /dev/null localhost:4000/status 2>/dev/null && break
-    $D ps -q --filter "name=$SERVER" | grep -q . || break
+    [ -n "$($D ps -q --filter "name=$SERVER" 2>/dev/null)" ] || break
     sleep 1
   done
   if ! $D exec "$SERVER" curl -sf -o /dev/null localhost:4000/status 2>/dev/null; then
