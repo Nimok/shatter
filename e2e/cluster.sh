@@ -34,6 +34,10 @@
 # are cached in the volumes shatter-cluster[-n]-deps, shatter-cluster[-n]-build
 # and shatter-cluster[-n]-rel; `docker volume rm` them to force a clean build.
 # A new slot's deps and build volumes start as a copy of slot 0's.
+#
+# A run that FAILs (or aborts) saves the three node logs, its FAIL lines and ACKs
+# under e2e/run-results/<UTC time>-cluster-slot<n>/ (git-ignored) and prints
+# that path. A passing run saves nothing.
 set -uo pipefail
 
 D="${DOCKER:-docker}"
@@ -41,6 +45,7 @@ E2E="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$E2E/.." && pwd)"
 . "$E2E/slots.sh"
 e2e_claim_slot
+e2e_stay_awake
 SFX=; [ "$SLOT" = 0 ] || SFX="-$SLOT"
 P=shatter-cluster$SFX
 LABEL="$E2E_LABEL=$SLOT"
@@ -55,8 +60,10 @@ CURL=curlimages/curl:8.11.1
 COOKIE=shatter-cluster-e2e
 
 pass=0 fail=0
+failures= # the FAIL lines, saved with the logs if the run fails
 ok()  { echo "PASS $*"; pass=$((pass + 1)); }
-bad() { echo "FAIL $*"; fail=$((fail + 1)); }
+bad() { echo "FAIL $*"; fail=$((fail + 1)); failures="${failures}FAIL $*
+"; }
 check() { local name=$1; shift; if "$@"; then ok "$name"; else bad "$name"; fi; }
 
 c()       { echo "$P-$1"; }
@@ -67,7 +74,22 @@ HOSTS="shatter@$(dist_ip n1),shatter@$(dist_ip n2),shatter@$(dist_ip n3)"
 NODE_NAMES="['shatter@$(dist_ip n1)', 'shatter@$(dist_ip n2)', 'shatter@$(dist_ip n3)']"
 SERVER_IDS="['$(lan_ip n1)', '$(lan_ip n2)', '$(lan_ip n3)']"
 
+# A failed or aborted run (not one interrupted with Ctrl-C or SIGTERM) keeps
+# the node logs and the recorded ACKs (ip mac), before the containers go.
+save_results() {
+  local dir n
+  case $1 in 0 | 130 | 143) [ "$fail" -gt 0 ] || return 0 ;; esac
+  $D inspect "$(c n1)" >/dev/null 2>&1 || return 0
+  dir="$E2E/run-results/$(date -u +%Y%m%dT%H%M%SZ)-cluster-slot$SLOT"
+  mkdir -p "$dir" || return 0
+  for n in $NODES; do $D logs -t "$(c "$n")" >"$dir/$n.log" 2>&1; done
+  printf '%s' "$failures" >"$dir/failures.txt"
+  [ -s "${ACKS:-}" ] && cp "$ACKS" "$dir/acks.txt"
+  echo "node logs of this failed run: $dir"
+}
+
 cleanup() {
+  save_results "$1"
   if [ "${KEEP:-0}" = 1 ] && $D ps -q --filter "label=$LABEL" | grep -q .; then
     e2e_keep
     echo "KEEP=1: containers left running ($P-n1..n3); slot $SLOT stays taken until you docker rm -f them"
@@ -77,7 +99,7 @@ cleanup() {
   for n in $NODES; do $D rm -f "$(c "$n")" >/dev/null 2>&1; done
   $D network rm "$DIST" "$LAN" >/dev/null 2>&1
 }
-trap 'cleanup; e2e_release' EXIT
+trap 'cleanup $?; e2e_release' EXIT
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -141,7 +163,7 @@ e2e_seed_volume shatter-cluster-build $P-build "$ELIXIR"
 echo "== building the release (MIX_ENV=prod) from the working tree"
 $D run --rm --init --label "$LABEL" -v "$REPO":/src:ro -v $P-deps:/work/deps -v $P-build:/work/_build -v $P-rel:/rel "$ELIXIR" bash -c '
     set -e
-    tar -C /src --exclude=./_build --exclude=./deps --exclude=./.claude -cf - . | tar -C /work -xf -
+    tar -C /src --exclude=./_build --exclude=./deps --exclude=./.claude --exclude=./e2e/run-results --exclude=./e2e/load-results -cf - . | tar -C /work -xf -
     cd /work
     mix local.hex --force >/dev/null && mix local.rebar --force >/dev/null
     export MIX_ENV=prod

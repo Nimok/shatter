@@ -172,7 +172,7 @@ KEEP=1 e2e/cluster.sh     # leave the three node containers running afterwards
 | Heal | n2 restarted, n3 reconnected: n3 reloads from the majority by itself, sees the leases granted during the partition, and DHCP works on all three |
 | Restart | n3 stopped, leases granted meanwhile, n3 started: it loads its disc copy and has every lease of the run |
 
-Afterwards it fails if any node log contains a crash report. Its networks, containers and volumes (`shatter-cluster-deps`, `shatter-cluster-build`, `shatter-cluster-rel`) are separate from `e2e/run.sh`'s, so the two never clash. The names and addresses above are slot 0's; a run in slot *n* uses `shatter-cluster-n-…` names, the LAN `10.78.2n.0/24` and the distribution network `10.78.(2n+1).0/24` (see [Parallel runs](#parallel-runs-docker)).
+Afterwards it fails if any node log contains a crash report. A failed run saves its three node logs, its `FAIL` lines and the ACKs it recorded under `e2e/run-results/<UTC time>-cluster-slot<n>/`, like `e2e/run.sh` (see **Failure logs** under [DHCP compliance tests](#dhcp-compliance-tests-docker)). Its networks, containers and volumes (`shatter-cluster-deps`, `shatter-cluster-build`, `shatter-cluster-rel`) are separate from `e2e/run.sh`'s, so the two never clash. The names and addresses above are slot 0's; a run in slot *n* uses `shatter-cluster-n-…` names, the LAN `10.78.2n.0/24` and the distribution network `10.78.(2n+1).0/24` (see [Parallel runs](#parallel-runs-docker)).
 
 ## Manual DHCP smoke test on macOS
 
@@ -241,6 +241,16 @@ KEEP=1 e2e/run.sh     # leave the server container running afterwards to inspect
 Afterwards the runner fails if the server log contains any crash report.
 
 **Output.** Each line starts with `PASS`, `FAIL`, `GAP` or `NOTE`. A `GAP` is a known missing feature tied to an issue; it doesn't fail the run. Once the feature lands, turn that `GAP` into a hard check.
+
+**Failure logs.** When a run ends with any `FAIL`, or aborts with an error, the script saves the evidence before it removes the server container, and prints the path:
+
+```
+server log of this failed run: e2e/run-results/20261210T141502Z-slot1/
+```
+
+The directory (git-ignored) holds `server.log` (`docker logs -t`, so each line has a full timestamp), `failures.txt` (the run's `FAIL` lines) and `probe.txt` (the probe's whole output). The server logs at `debug` level, so the log shows every received message with its xid, each offer and bind with the lease end, and how many leases each reaper sweep reclaimed. A passing run saves nothing and prints the same output as before; a run stopped with Ctrl-C saves nothing either. `e2e/cluster.sh` does the same with its three node logs.
+
+**Sleep.** On macOS, `e2e/run.sh` and `e2e/cluster.sh` run `caffeinate -i` while they run, so the machine doesn't idle-sleep in the middle of a run (closing the lid still sleeps it). A sleep freezes the Docker VM, and on wake the VM's clock jumps ahead by the time slept, so every lease of the run expires at once and timing checks fail for no fault of the server. The probe's check that a re-ACK extends a lease measures its own timing: if it ran too late to mean anything, it fails with "not checked, the run stalled" and says whether the clock jumped. Rerun such a run.
 
 **Adding a check.** Add a scenario function to `e2e/probe.py` and include it in the list at the bottom of the file. If it needs different pools, change `e2e/pools.json` and the constants at the top of `probe.py` together. Addresses in both are written from the run's network prefix (`NET` in `pools.json`, the `NET` variable in `probe.py`), never as literal `10.77.0.x`, so they work in every slot.
 

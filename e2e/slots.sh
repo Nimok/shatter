@@ -72,6 +72,16 @@ _e2e_traps() {
   trap 'exit 143' TERM
 }
 
+# On macOS, keeps the machine from idle-sleeping while this script runs. A
+# sleep freezes the Docker VM, and when the machine wakes the VM's clock jumps
+# ahead by the time slept: every lease of the run expires at once, and checks
+# that time leases fail although the server did nothing wrong. Lid-close sleep
+# is not prevented.
+e2e_stay_awake() {
+  command -v caffeinate >/dev/null 2>&1 || return 0
+  caffeinate -i -w $$ >/dev/null 2>&1 &
+}
+
 # Releases the lock this script holds (EXIT trap; the scripts call it after
 # their own cleanup).
 e2e_release() {
