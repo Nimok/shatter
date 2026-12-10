@@ -5,6 +5,7 @@
 #   e2e/load.sh                  # ramp, then storm, then renew
 #   e2e/load.sh ramp             # only the named scenario(s)
 #   RATES="100 200" e2e/load.sh ramp
+#   RATES=400 RAMP_MACS=1000 e2e/load.sh ramp   # clients come back (repeated MACs)
 #
 # perfdhcp acts as a DHCP relay: every request carries giaddr = its own
 # address, so Shatter answers it by unicast on port 67 and one container can
@@ -18,7 +19,10 @@
 #
 # Scenarios:
 #   ramp    new clients (full DORA) at each rate in RATES for STEP_SECONDS;
-#           stops at the first rate that is not sustained
+#           stops at the first rate that is not sustained. With RAMP_MACS
+#           set low, perfdhcp draws each exchange's MAC from only that many,
+#           so the same clients come back, often with an exchange still in
+#           flight (a new DISCOVER from a MAC the server is still serving)
 #   storm   STORM_CLIENTS clients start at once (perfdhcp's avalanche
 #           scenario, with retransmission back-off), like after a power cut
 #   renew   RENEW_RATE new clients/s plus RENEW_PERCENT % as many renewals
@@ -55,12 +59,23 @@
 #
 # Env (defaults in brackets):
 #   RATES [50 100 150 200 300 400 600 800]   STEP_SECONDS [15]
+#   RAMP_MACS [1000000] distinct MACs ramp draws its clients from (perfdhcp -R)
 #   MAX_DROP [1] (% drops above which a step fails)
 #   STORM_CLIENTS [2000]   STORM_SECONDS [120] (give up on the storm after this)
+#   STORM_LAPSED [0] clients that take a LEASE_SECONDS lease on the storm's
+#   server first, at 2,000/s. The storm then starts in the second before the
+#   reaper's first sweep after their leases have lapsed (the interval is set
+#   so that is its first sweep, unless REAPER_INTERVAL_MS is), so the storm
+#   reuses their addresses while that sweep deletes them (with POOL_SIZE =
+#   STORM_LAPSED, so the storm's next-fit search starts over among them)
 #   RENEW_RATE [100]   RENEW_PERCENT [80]
 #   POOL_SIZE [65000] addresses (max 65279)
 #   LEASE_SECONDS [3600]   MEM [3g] (250k leases take ~0.3 GB)
+#   REAPER_INTERVAL_MS [60000] the server's lease reaper interval
 #   LOG_LEVEL [warning] (server Logger level)
+#   DISC_COPIES [0] 1 runs the server as a named node (as a release does), so
+#   its tables are disc_copies with a transaction log and dumps, instead of the
+#   RAM-only tables of an unnamed node
 #   RELAYS [5] (1..8)   RELAY_POOL_SIZE [65000] addresses per relay (max 65279)
 #   CEILING_RATES [2400 3200 4800 6400 9600 12800 16000 19200 21600] total new
 #   clients/s (a rate whose clients do not fit the pools is skipped)
@@ -90,15 +105,19 @@ DEBIAN=debian:bookworm-slim
 
 RATES="${RATES:-50 100 150 200 300 400 600 800}"
 STEP_SECONDS="${STEP_SECONDS:-15}"
+RAMP_MACS="${RAMP_MACS:-1000000}"
 MAX_DROP="${MAX_DROP:-1}"
 STORM_CLIENTS="${STORM_CLIENTS:-2000}"
 STORM_SECONDS="${STORM_SECONDS:-120}"
+STORM_LAPSED="${STORM_LAPSED:-0}"
+REAPER_INTERVAL_MS="${REAPER_INTERVAL_MS:-}"
 RENEW_RATE="${RENEW_RATE:-100}"
 RENEW_PERCENT="${RENEW_PERCENT:-80}"
 POOL_SIZE="${POOL_SIZE:-65000}"
 LEASE_SECONDS="${LEASE_SECONDS:-3600}"
 MEM="${MEM:-3g}"
 LOG_LEVEL="${LOG_LEVEL:-warning}"
+DISC_COPIES="${DISC_COPIES:-0}"
 OUT="${OUT:-$E2E/load-results/$(date +%Y%m%d-%H%M%S)}"
 SCENARIOS="${*:-ramp storm renew}"
 
@@ -185,7 +204,7 @@ start_server() {
   filled=0
   $D rm -f "$SERVER" >/dev/null 2>&1
   $D run -d --name "$SERVER" --network "$net" --ip "$ip" --memory "$MEM" --memory-swap "$MEM" \
-    -e LOG_LEVEL="$LOG_LEVEL" \
+    -e LOG_LEVEL="$LOG_LEVEL" -e DISC_COPIES="$DISC_COPIES" -e REAPER_INTERVAL_MS="${reaper_ms:-${REAPER_INTERVAL_MS:-60000}}" -e SHATTER_CLUSTER_STRATEGY=none -e SHATTER_FORMATION_WINDOW_MS=0 \
     -v "$REPO":/src:ro -v shatter-e2e-deps:/work/deps -v shatter-e2e-build:/work/_build "$ELIXIR" bash -c '
       set -e
       tar -C /src --exclude=./_build --exclude=./deps --exclude=./.claude --exclude=./e2e/load-results -cf - . | tar -C /work -xf -
@@ -193,6 +212,7 @@ start_server() {
       cd /work
       mix local.hex --force >/dev/null && mix local.rebar --force >/dev/null
       mix deps.get >/dev/null && mix compile >/dev/null 2>&1
+      if [ "$DISC_COPIES" = 1 ]; then exec elixir --sname shatter -S mix run --no-halt e2e/load_sampler.exs; fi
       exec mix run --no-halt e2e/load_sampler.exs' >/dev/null || return 1
   for _ in $(seq 1 300); do
     $D exec "$SERVER" curl -sf -o /dev/null localhost:4000/status 2>/dev/null && break
@@ -216,6 +236,11 @@ server_state() {
   esac
 }
 
+# The last server second the load sampler has reported.
+server_second() {
+  $D logs "$SERVER" 2>&1 | sed -n 's/^LOADSTAT t=\([0-9]*\).*/\1/p' | tail -1
+}
+
 # perfdhcp as a relay at CLIENT_IP. A different MAC base per step keeps every
 # step's clients new to the server.
 step=0
@@ -231,9 +256,41 @@ run_step() {
   local label="$1" name="$2"; shift 2
   STEP_TIMEOUT=$((STEP_SECONDS + 30))
   [ "$name" = storm ] && STEP_TIMEOUT=$STORM_SECONDS
+  local since=0 reaper_ms="" interval first_sweep t
+  if [ "$name" = storm ] && [ "$STORM_LAPSED" -gt 0 ]; then
+    # Unless REAPER_INTERVAL_MS is set, the interval puts the reaper's first
+    # sweep after the pre-fill (at 2,000/s) and its leases have lapsed.
+    reaper_ms=${REAPER_INTERVAL_MS:-$(((STORM_LAPSED / 2000 + LEASE_SECONDS + 30) * 1000))}
+    if [ "$reaper_ms" -lt 1000 ] || [ $((reaper_ms % 1000)) -ne 0 ]; then
+      echo "   REAPER_INTERVAL_MS=$reaper_ms: the storm is timed in whole server seconds, so it must be a multiple of 1000" >&2
+      exit 2
+    fi
+    interval=$((reaper_ms / 1000))
+  fi
   start_server || exit 2
+  if [ -n "$reaper_ms" ]; then
+    echo "   $STORM_LAPSED clients take ${LEASE_SECONDS}s leases first"
+    STEP_TIMEOUT=$((STORM_LAPSED / 2000 + 60)) perfdhcp -r 2000 -n "$STORM_LAPSED" -R "$MANY" -W 2000000 >"$OUT/$name-lapsed.perfdhcp.txt"
+    STEP_TIMEOUT=$STORM_SECONDS
+    # The reaper sweeps every $interval server seconds. Its first sweep at which
+    # every pre-filled lease has lapsed: the first multiple of the interval
+    # after the pre-fill's last grant (in the server second now under way)
+    # plus LEASE_SECONDS.
+    t=$(server_second); t=${t:-0}
+    first_sweep=$(((t + 1 + LEASE_SECONDS + interval - 1) / interval * interval))
+    echo "   the pre-fill ended at server second $t; the storm starts just before the reaper's sweep at server second $first_sweep"
+    while :; do
+      t=$(server_second)
+      [ "${t:-0}" -ge $((first_sweep - 2)) ] && break
+      [ "$(server_state)" = running ] || break
+      sleep 0.5
+    done
+    if [ "${t:-0}" -ge "$first_sweep" ]; then echo "   the storm starts after the reaper's sweep at server second $first_sweep"; fi
+    # Server seconds so far, so the report counts only the storm's samples.
+    since=$t
+  fi
   perfdhcp "$@" >"$OUT/$name.perfdhcp.txt"
-  report_step "$label" "$name" "$OUT/$name.perfdhcp.txt"
+  report_step "$label" "$name" "$OUT/$name.perfdhcp.txt" --since "${since:-0}"
 }
 
 # Reports a step: label, name, perfdhcp output file(s) (comma-separated), then
@@ -317,14 +374,15 @@ for scenario in $SCENARIOS; do
   prev=$this this=$scenario
   case "$scenario" in
   ramp)
-    echo; echo "== ramp: new clients, ${STEP_SECONDS}s per rate, a rate holds with ≤ ${MAX_DROP}% drops"
+    echo; echo "== ramp: new clients, ${STEP_SECONDS}s per rate, a rate holds with ≤ ${MAX_DROP}% drops$([ "$RAMP_MACS" != 1000000 ] && echo ", clients drawn from $RAMP_MACS MACs")"
     sustained=0 limit=""
     for rate in $RATES; do
-      if [ $((rate * STEP_SECONDS)) -gt "$POOL_SIZE" ]; then
-        echo "── $rate/s: skipped, $((rate * STEP_SECONDS)) clients would not fit in the pool (raise POOL_SIZE or lower STEP_SECONDS)"
+      clients=$((rate * STEP_SECONDS < RAMP_MACS ? rate * STEP_SECONDS : RAMP_MACS))
+      if [ "$clients" -gt "$POOL_SIZE" ]; then
+        echo "── $rate/s: skipped, $clients clients would not fit in the pool (raise POOL_SIZE or lower STEP_SECONDS)"
         continue
       fi
-      run_step "$rate new clients/s" "ramp-$rate" -r "$rate" -R 1000000 -p "$STEP_SECONDS" -t "$STEP_SECONDS" -W 2000000
+      run_step "$rate new clients/s" "ramp-$rate" -r "$rate" -R "$RAMP_MACS" -p "$STEP_SECONDS" -t "$STEP_SECONDS" -W 2000000
       case "$verdict" in
         ok) sustained=$rate ;;
         crashed) limit=$rate; fail=1; break ;;
