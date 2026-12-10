@@ -474,10 +474,12 @@ defmodule Shatter.Store do
     end
   end
 
+  # After the delete commits, the pool's next-fit cursors are dropped on every
+  # node (Shatter.Allocator.forget_pool/1).
   @spec delete_pool(term()) :: :ok | {:error, term()}
   def delete_pool(id) do
     case txn(fn -> :mnesia.delete(:pools, id, :write) end) do
-      {:ok, :ok} -> :ok
+      {:ok, :ok} -> Shatter.Allocator.forget_pool(id)
       {:error, reason} -> {:error, reason}
     end
   end
