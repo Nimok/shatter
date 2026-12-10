@@ -44,6 +44,7 @@ defmodule Shatter.LoadSampler do
     :ets.insert(table, {:fail_reasons, %{}})
     for c <- @event_counters, do: :ets.insert(table, {c, 0})
     :ets.insert(table, {:gc_ms, 0})
+    # Cumulative, never reset: a sweep's count is the difference across it.
     :ets.insert(table, {:expired_total, 0})
     :ets.insert(table, {:t, 0})
     spawn(fn -> watch(table) end)
@@ -198,7 +199,6 @@ defmodule Shatter.LoadSampler do
     events = for c <- @event_counters, do: {c, swap(table, c)}
     [{_, gc_ms}] = :ets.lookup(table, :gc_ms)
     :ets.insert(table, {:gc_ms, 0})
-    :ets.insert(table, {:expired_total, 0})
 
     IO.puts(
       "LOADSTAT t=#{t + 1} " <>

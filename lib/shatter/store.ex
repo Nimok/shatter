@@ -498,14 +498,18 @@ defmodule Shatter.Store do
     :exit, {:aborted, reason} -> {:error, reason}
   end
 
-  # Only a hint, read without a lock: delete_if_reclaimable/2 decides.
+  # Only a hint, read without a lock: delete_if_reclaimable/2 decides. A record
+  # it cannot judge (a failed read, or an expires_at reclaimable?/2 cannot
+  # compare) goes to the locked check, whose transaction aborts on the same
+  # error and halts the sweep with {:error, reason, deleted}, rather than the
+  # sweep raising outside a transaction and losing the leases it deleted.
   defp dirty_reclaimable?(ip, now) do
     case :mnesia.dirty_read(:leases, ip) do
       [record] -> reclaimable?(record, now)
       [] -> false
     end
   catch
-    :exit, _ -> true
+    kind, _ when kind in [:exit, :error] -> true
   end
 
   defp delete_if_reclaimable(ip, now) do

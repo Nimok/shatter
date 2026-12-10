@@ -64,8 +64,8 @@
 #   STORM_CLIENTS [2000]   STORM_SECONDS [120] (give up on the storm after this)
 #   STORM_LAPSED [0] clients that take a LEASE_SECONDS lease on the storm's
 #   server first, at 2,000/s. The storm then starts in the second before the
-#   reaper's first sweep, which comes once their leases have lapsed (its
-#   interval is set for that unless REAPER_INTERVAL_MS is), so the storm
+#   reaper's first sweep after their leases have lapsed (the interval is set
+#   so that is its first sweep, unless REAPER_INTERVAL_MS is), so the storm
 #   reuses their addresses while that sweep deletes them (with POOL_SIZE =
 #   STORM_LAPSED, so the storm's next-fit search starts over among them)
 #   RENEW_RATE [100]   RENEW_PERCENT [80]
@@ -231,6 +231,11 @@ server_state() {
   esac
 }
 
+# The last server second the load sampler has reported.
+server_second() {
+  $D logs "$SERVER" 2>&1 | sed -n 's/^LOADSTAT t=\([0-9]*\).*/\1/p' | tail -1
+}
+
 # perfdhcp as a relay at CLIENT_IP. A different MAC base per step keeps every
 # step's clients new to the server.
 step=0
@@ -246,25 +251,36 @@ run_step() {
   local label="$1" name="$2"; shift 2
   STEP_TIMEOUT=$((STEP_SECONDS + 30))
   [ "$name" = storm ] && STEP_TIMEOUT=$STORM_SECONDS
-  local since=0 reaper_ms="" first_sweep t
+  local since=0 reaper_ms="" interval first_sweep t
   if [ "$name" = storm ] && [ "$STORM_LAPSED" -gt 0 ]; then
-    # The reaper's first sweep once the leases have lapsed (server seconds).
-    first_sweep=$((STORM_LAPSED / 2000 + LEASE_SECONDS + 30))
-    reaper_ms=${REAPER_INTERVAL_MS:-$((first_sweep * 1000))}
-    first_sweep=$((reaper_ms / 1000))
+    # Unless REAPER_INTERVAL_MS is set, the interval puts the reaper's first
+    # sweep after the pre-fill (at 2,000/s) and its leases have lapsed.
+    reaper_ms=${REAPER_INTERVAL_MS:-$(((STORM_LAPSED / 2000 + LEASE_SECONDS + 30) * 1000))}
+    if [ "$reaper_ms" -lt 1000 ] || [ $((reaper_ms % 1000)) -ne 0 ]; then
+      echo "   REAPER_INTERVAL_MS=$reaper_ms: the storm is timed in whole server seconds, so it must be a multiple of 1000" >&2
+      exit 2
+    fi
+    interval=$((reaper_ms / 1000))
   fi
   start_server || exit 2
   if [ -n "$reaper_ms" ]; then
-    echo "   $STORM_LAPSED clients take ${LEASE_SECONDS}s leases first; the storm starts just before the reaper's sweep at server second $first_sweep"
+    echo "   $STORM_LAPSED clients take ${LEASE_SECONDS}s leases first"
     STEP_TIMEOUT=$((STORM_LAPSED / 2000 + 60)) perfdhcp -r 2000 -n "$STORM_LAPSED" -R "$MANY" -W 2000000 >"$OUT/$name-lapsed.perfdhcp.txt"
     STEP_TIMEOUT=$STORM_SECONDS
+    # The reaper sweeps every $interval server seconds. Its first sweep at which
+    # every pre-filled lease has lapsed: the first multiple of the interval
+    # after the pre-fill's last grant (in the server second now under way)
+    # plus LEASE_SECONDS.
+    t=$(server_second); t=${t:-0}
+    first_sweep=$(((t + 1 + LEASE_SECONDS + interval - 1) / interval * interval))
+    echo "   the pre-fill ended at server second $t; the storm starts just before the reaper's sweep at server second $first_sweep"
     while :; do
-      t=$($D logs "$SERVER" 2>&1 | sed -n 's/^LOADSTAT t=\([0-9]*\).*/\1/p' | tail -1)
+      t=$(server_second)
       [ "${t:-0}" -ge $((first_sweep - 2)) ] && break
       [ "$(server_state)" = running ] || break
       sleep 0.5
     done
-    if [ "${t:-0}" -ge "$first_sweep" ]; then echo "   the pre-fill ran past the reaper's first sweep (raise REAPER_INTERVAL_MS)"; fi
+    if [ "${t:-0}" -ge "$first_sweep" ]; then echo "   the storm starts after the reaper's sweep at server second $first_sweep"; fi
     # Server seconds so far, so the report counts only the storm's samples.
     since=$t
   fi

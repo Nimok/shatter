@@ -225,6 +225,50 @@ defmodule Shatter.StoreTest do
       assert {:ok, [^lapsed]} = Store.delete_reclaimable([lapsed.ip, renewed.ip], now)
       assert {:ok, [^renewed]} = Store.list_leases()
     end
+
+    # A record whose expires_at reclaimable?/2 cannot compare makes the
+    # transaction that re-reads it abort (with :function_clause), which is a
+    # real abort, not one of the conflicts the sweep skips.
+    test "a batch that aborts partway: returns the leases the earlier batches deleted" do
+      now = DateTime.utc_now()
+
+      for i <- 1..300,
+          do: :ok = Store.insert_lease(%{@lease | ip: {10, 0, div(i, 256), rem(i, 256)}, state: :bound, expires_at: DateTime.add(now, -1, :second)})
+
+      # The sweep's batches follow the table's traversal order; the last record
+      # in it falls in the third batch, after two have committed.
+      ips = :mnesia.dirty_select(:leases, [{{:leases, :"$1", :_, :_, :_, :_, :_, :_, :_}, [], [:"$1"]}])
+      broken_ip = List.last(ips)
+      [broken] = :mnesia.dirty_read(:leases, broken_ip)
+      :ok = :mnesia.dirty_write(put_elem(broken, 3, nil))
+
+      assert {:error, {:function_clause, _}, deleted} = Store.delete_expired(now)
+      assert length(deleted) == 200
+      assert Enum.all?(deleted, &match?(%Lease{state: :bound}, &1))
+      {:ok, left} = Store.list_leases()
+      assert length(left) == 100
+      assert MapSet.new(Enum.map(deleted, & &1.ip)) == MapSet.difference(MapSet.new(ips), MapSet.new(left, & &1.ip))
+    end
+
+    test "a batch retried record by record that aborts partway: returns the leases it deleted" do
+      now = DateTime.utc_now()
+      lapsed = for n <- 1..4, do: %{@lease | ip: {192, 168, 1, n}, state: :bound, expires_at: DateTime.add(now, -1, :second)}
+      [a, b, contested, broken] = lapsed
+      Enum.each(lapsed, &(:ok = Store.insert_lease(&1)))
+      :ok = :mnesia.dirty_write(put_elem(lease_record(broken), 3, nil))
+
+      # The batch loses its conflict over `contested` and is retried record by
+      # record: `a` and `b` commit, `contested` is skipped, `broken` aborts.
+      holder = hold_write_lock(contested.ip)
+
+      assert {:error, {:function_clause, _}, deleted} =
+               Store.delete_reclaimable([a.ip, b.ip, contested.ip, broken.ip], now)
+
+      assert Enum.sort_by(deleted, & &1.ip) == [a, b]
+      release(holder)
+      {:ok, left} = Store.list_leases()
+      assert Enum.sort_by(left, & &1.ip) |> Enum.map(& &1.ip) == [contested.ip, broken.ip]
+    end
   end
 
   # Starts a transaction that write-locks `ip`, runs `fun` in it and waits for
