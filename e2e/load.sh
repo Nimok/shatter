@@ -143,6 +143,8 @@ case " $SCENARIOS " in *" ceiling "* | *" fill "* | *" steady "*) relays_used=1 
 # and e2e/cluster.sh runs to finish, and they wait for it (e2e/slots.sh).
 . "$E2E/slots.sh"
 e2e_load_lock || exit 2
+# A host sleep freezes the Docker VM and would spoil the measurement.
+e2e_stay_awake
 
 fail=0
 mkdir -p "$OUT"
@@ -207,7 +209,7 @@ start_server() {
     -e LOG_LEVEL="$LOG_LEVEL" -e DISC_COPIES="$DISC_COPIES" -e REAPER_INTERVAL_MS="${reaper_ms:-${REAPER_INTERVAL_MS:-60000}}" -e SHATTER_CLUSTER_STRATEGY=none -e SHATTER_FORMATION_WINDOW_MS=0 \
     -v "$REPO":/src:ro -v shatter-e2e-deps:/work/deps -v shatter-e2e-build:/work/_build "$ELIXIR" bash -c '
       set -e
-      tar -C /src --exclude=./_build --exclude=./deps --exclude=./.claude --exclude=./e2e/load-results -cf - . | tar -C /work -xf -
+      tar -C /src --exclude=./_build --exclude=./deps --exclude=./.claude --exclude=./e2e/load-results --exclude=./e2e/run-results -cf - . | tar -C /work -xf -
       cp /work/e2e/server_config.exs /work/config/dev.exs
       cd /work
       mix local.hex --force >/dev/null && mix local.rebar --force >/dev/null

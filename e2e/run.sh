@@ -22,6 +22,10 @@
 # taken while it runs, until you `docker rm -f` it). Compiled deps are cached in the docker
 # volumes shatter-e2e[-n]-deps and shatter-e2e[-n]-build; `docker volume rm`
 # them to force a clean build. A new slot's volumes start as a copy of slot 0's.
+#
+# A run that FAILs (or aborts) saves the server log (debug level), its FAIL
+# lines and the probe's output under e2e/run-results/<UTC time>-slot<n>/
+# (git-ignored) and prints that path. A passing run saves nothing.
 set -uo pipefail
 
 D="${DOCKER:-docker}"
@@ -29,6 +33,7 @@ E2E="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$E2E/.." && pwd)"
 . "$E2E/slots.sh"
 e2e_claim_slot
+e2e_stay_awake
 SFX=; [ "$SLOT" = 0 ] || SFX="-$SLOT"
 NET=shatter-e2e$SFX
 SERVER=shatter-e2e$SFX-server
@@ -44,11 +49,29 @@ NMAP=instrumentisto/nmap:7.98
 CURL=curlimages/curl:8.11.1
 
 pass=0 fail=0 gap=0
+failures= # the FAIL lines, saved with the logs if the run fails
+probe_out=
 ok()   { echo "PASS $*"; pass=$((pass + 1)); }
-bad()  { echo "FAIL $*"; fail=$((fail + 1)); }
+bad()  { echo "FAIL $*"; fail=$((fail + 1)); failures="${failures}FAIL $*
+"; }
 known(){ echo "GAP  $*"; gap=$((gap + 1)); }
 
+# A failed or aborted run keeps the server log (a run interrupted with Ctrl-C
+# or SIGTERM only if a check had already failed), before the container goes.
+save_results() {
+  local dir
+  case $1 in 0 | 130 | 143) [ "$fail" -gt 0 ] || return 0 ;; esac
+  $D inspect "$SERVER" >/dev/null 2>&1 || return 0
+  dir="$E2E/run-results/$(date -u +%Y%m%dT%H%M%SZ)-slot$SLOT"
+  mkdir -p "$dir" || return 0
+  $D logs -t "$SERVER" >"$dir/server.log" 2>&1
+  printf '%s' "$failures" >"$dir/failures.txt"
+  [ -n "$probe_out" ] && printf '%s\n' "$probe_out" >"$dir/probe.txt"
+  echo "server log of this failed run: $dir"
+}
+
 cleanup() {
+  save_results "$1"
   if [ "${KEEP:-0}" = 1 ] && [ -n "$($D ps -q --filter "label=$LABEL" 2>/dev/null)" ]; then
     e2e_keep
     echo "KEEP=1: server left running as $SERVER on $NET; slot $SLOT stays taken while it runs (docker rm -f $SERVER)"
@@ -58,7 +81,7 @@ cleanup() {
   $D rm -f "$SERVER" >/dev/null 2>&1
   $D network rm "$NET" >/dev/null 2>&1
 }
-trap 'cleanup; e2e_release' EXIT
+trap 'cleanup $?; e2e_release' EXIT
 
 e2e_remove_slot
 $D rm -f "$SERVER" >/dev/null 2>&1
@@ -76,7 +99,7 @@ e2e_seed_volume shatter-e2e-build "$BUILD" "$ELIXIR"
 $D run -d --name "$SERVER" --label "$LABEL" --network "$NET" --ip "$PREFIX.2" \
   -v "$REPO":/src:ro -v "$DEPS":/work/deps -v "$BUILD":/work/_build "$ELIXIR" bash -c '
     set -e
-    tar -C /src --exclude=./_build --exclude=./deps --exclude=./.claude -cf - . | tar -C /work -xf -
+    tar -C /src --exclude=./_build --exclude=./deps --exclude=./.claude --exclude=./e2e/run-results --exclude=./e2e/load-results -cf - . | tar -C /work -xf -
     cp /work/e2e/server_config.exs /work/config/dev.exs
     cd /work
     mix local.hex --force >/dev/null && mix local.rebar --force >/dev/null
@@ -167,8 +190,11 @@ echo; echo "== 4. e2e/probe.py: wire format and edge cases"
 out=$($D run --rm --init --label "$LABEL" --network "$NET" --ip "$PREFIX.119" -e ME="$PREFIX.119" -e NET="$PREFIX" -v "$E2E":/e2e:ro "$PYTHON" \
   python -I /e2e/probe.py 2>&1)
 status=$?
+probe_out=$out
 echo "$out" | sed 's/^/   /'
 p=$(echo "$out" | grep -c "^PASS"); f=$(echo "$out" | grep -c "^FAIL"); g=$(echo "$out" | grep -c "^GAP")
+[ "$f" -gt 0 ] && failures="$failures$(echo "$out" | grep "^FAIL")
+"
 pass=$((pass + p)); fail=$((fail + f)); gap=$((gap + g))
 [ $status -ne 0 ] && [ "$f" -eq 0 ] && bad "probe.py exited $status without reporting a FAIL"
 

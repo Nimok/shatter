@@ -31,3 +31,6 @@ shatter-*.tar
 
 # Output of e2e/load.sh.
 /e2e/load-results/
+
+# Server logs of failed e2e/run.sh and e2e/cluster.sh runs.
+/e2e/run-results/
