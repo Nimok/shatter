@@ -140,6 +140,12 @@ defmodule Shatter.Test.OnPeer do
     |> Task.await_many(30_000)
   end
 
+  @doc "`GET /status` through the router on this node: `{http_status, decoded_body}`."
+  def get_status do
+    conn = Plug.Test.conn(:get, "/status") |> Shatter.API.Router.call(Shatter.API.Router.init([]))
+    {conn.status, Jason.decode!(conn.resp_body)}
+  end
+
   def lease_macs do
     {:ok, leases} = Store.list_leases()
     leases |> Enum.map(& &1.mac) |> Enum.sort()

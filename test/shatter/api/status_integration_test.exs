@@ -112,7 +112,9 @@ defmodule Shatter.API.StatusIntegrationTest do
              "cluster_nodes" => [],
              "lease_count" => 0,
              "pool_count" => 1,
-             "mnesia_status" => "running"
+             "mnesia_status" => "running",
+             "leases_by_node" => %{},
+             "pools" => [%{"id" => "status_integration_pool", "size" => 11, "active" => 0, "declined" => 0, "utilization" => 0.0}]
            }
   end
 
@@ -136,6 +138,13 @@ defmodule Shatter.API.StatusIntegrationTest do
 
     :gen_udp.close(client)
 
-    assert %{"lease_count" => 1, "mnesia_status" => "running"} = get_status(http_port)
+    node_name = Atom.to_string(node())
+
+    assert %{
+             "lease_count" => 1,
+             "mnesia_status" => "running",
+             "leases_by_node" => %{^node_name => 1},
+             "pools" => [%{"active" => 1, "size" => 11, "utilization" => 0.0909}]
+           } = get_status(http_port)
   end
 end

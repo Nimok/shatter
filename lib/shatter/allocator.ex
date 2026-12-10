@@ -18,7 +18,9 @@ defmodule Shatter.Allocator do
   the one this node offered last (next-fit, wrapping at the end of the range),
   not the lowest free one: finding it takes a few record reads instead of a
   scan of the whole table, and a released address is not handed straight to
-  the next client.
+  the next client. Each node starts its search at its own offset into the
+  range (`start_offset/2`), so the nodes of a cluster answering the same
+  broadcast DISCOVERs don't all contend for the same addresses.
 
   An `:offered` record holds its address only briefly: `offer_hold_seconds`
   (config, default 60 s) or the pool's lease duration if that is shorter.
@@ -180,14 +182,49 @@ defmodule Shatter.Allocator do
     end
   end
 
+  @doc """
+  Forgets a deleted pool's next-fit cursor on this node and every connected
+  node. `Shatter.Store.delete_pool/1` calls it after the delete commits, so a
+  pool re-created with the same id starts from a fresh cursor.
+
+  The other nodes are told with a fire-and-forget `:erpc.multicast/4`, not
+  left to notice lazily: no node ever allocates from a deleted pool, so
+  nothing would trigger a lazy erase. A node that is unreachable at that
+  moment keeps its entry; the cursor is only a hint, so that is harmless.
+  Erasing a `persistent_term` triggers a global GC scan, acceptable for
+  something as rare as deleting a pool.
+  """
+  @spec forget_pool(term()) :: :ok
+  def forget_pool(pool_id) do
+    :erpc.multicast(Node.list(), __MODULE__, :erase_cursor, [pool_id])
+    erase_cursor(pool_id)
+  end
+
+  @doc false
+  # The local half of forget_pool/1, also the target of its multicast.
+  @spec erase_cursor(term()) :: :ok
+  def erase_cursor(pool_id) do
+    _ = :persistent_term.erase(cursor_key(pool_id))
+    :ok
+  end
+
+  @doc """
+  The offset into a pool of `size` addresses at which `node`'s cursor starts.
+  Each node starts in a different part of the range, so during a broadcast
+  DISCOVER storm the nodes don't all probe, and collide on, the same addresses.
+
+  The name is hashed as a string: `:erlang.phash2/2` on the atom maps names
+  that differ only in their last character (`n1@host`, `n2@host`) to adjacent
+  or equal offsets.
+  """
+  @spec start_offset(node(), pos_integer()) :: non_neg_integer()
+  def start_offset(node, size), do: :erlang.phash2(Atom.to_string(node), size)
+
   @doc false
   # For tests: start the pool's next-fit search at the beginning of its range.
   @spec reset_cursor(term()) :: :ok
   def reset_cursor(pool_id) do
-    case :persistent_term.get({__MODULE__, :cursor, pool_id}, nil) do
-      nil -> :ok
-      ref -> :atomics.put(ref, 1, 0)
-    end
+    pool_id |> cursor_ref(fn -> 0 end) |> :atomics.put(1, 0)
   end
 
   # ── Private ────────────────────────────────────────────────────────────────
@@ -276,7 +313,8 @@ defmodule Shatter.Allocator do
   end
 
   # Next-fit search for a free address. Each pool has a per-node cursor (a
-  # hint, not state: losing it or racing on it never affects correctness). An
+  # hint, not state: losing it or racing on it never affects correctness),
+  # starting at start_offset/2 and erased by forget_pool/1. An
   # allocation reserves the cursor's offset with one atomic add, so concurrent
   # handlers start at different addresses, then reads candidates one by one from
   # there, wrapping at the end of the range. Each `read/1` takes a record read
@@ -328,13 +366,16 @@ defmodule Shatter.Allocator do
     end)
   end
 
-  defp cursor(%Pool{id: id}) do
-    key = {__MODULE__, :cursor, id}
+  defp cursor(%Pool{id: id} = pool), do: cursor_ref(id, fn -> start_offset(node(), Pool.size(pool)) end)
+
+  defp cursor_ref(pool_id, start_fun) do
+    key = cursor_key(pool_id)
 
     case :persistent_term.get(key, nil) do
       nil ->
         # Two racing first allocations may each create one; either is fine.
         ref = :atomics.new(1, signed: false)
+        :atomics.put(ref, 1, start_fun.())
         :persistent_term.put(key, ref)
         ref
 
@@ -342,6 +383,8 @@ defmodule Shatter.Allocator do
         ref
     end
   end
+
+  defp cursor_key(pool_id), do: {__MODULE__, :cursor, pool_id}
 
   defp ensure_pool!(%Pool{id: id}) do
     if :mnesia.read(:pools, id) == [], do: :mnesia.abort(:no_pool)
