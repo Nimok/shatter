@@ -5,6 +5,7 @@
 #   e2e/load.sh                  # ramp, then storm, then renew
 #   e2e/load.sh ramp             # only the named scenario(s)
 #   RATES="100 200" e2e/load.sh ramp
+#   RATES=400 RAMP_MACS=1000 e2e/load.sh ramp   # clients come back (repeated MACs)
 #
 # perfdhcp acts as a DHCP relay: every request carries giaddr = its own
 # address, so Shatter answers it by unicast on port 67 and one container can
@@ -18,7 +19,10 @@
 #
 # Scenarios:
 #   ramp    new clients (full DORA) at each rate in RATES for STEP_SECONDS;
-#           stops at the first rate that is not sustained
+#           stops at the first rate that is not sustained. With RAMP_MACS
+#           set low, perfdhcp draws each exchange's MAC from only that many,
+#           so the same clients come back, often with an exchange still in
+#           flight (a new DISCOVER from a MAC the server is still serving)
 #   storm   STORM_CLIENTS clients start at once (perfdhcp's avalanche
 #           scenario, with retransmission back-off), like after a power cut
 #   renew   RENEW_RATE new clients/s plus RENEW_PERCENT % as many renewals
@@ -55,6 +59,7 @@
 #
 # Env (defaults in brackets):
 #   RATES [50 100 150 200 300 400 600 800]   STEP_SECONDS [15]
+#   RAMP_MACS [1000000] distinct MACs ramp draws its clients from (perfdhcp -R)
 #   MAX_DROP [1] (% drops above which a step fails)
 #   STORM_CLIENTS [2000]   STORM_SECONDS [120] (give up on the storm after this)
 #   RENEW_RATE [100]   RENEW_PERCENT [80]
@@ -90,6 +95,7 @@ DEBIAN=debian:bookworm-slim
 
 RATES="${RATES:-50 100 150 200 300 400 600 800}"
 STEP_SECONDS="${STEP_SECONDS:-15}"
+RAMP_MACS="${RAMP_MACS:-1000000}"
 MAX_DROP="${MAX_DROP:-1}"
 STORM_CLIENTS="${STORM_CLIENTS:-2000}"
 STORM_SECONDS="${STORM_SECONDS:-120}"
@@ -312,14 +318,15 @@ for scenario in $SCENARIOS; do
   prev=$this this=$scenario
   case "$scenario" in
   ramp)
-    echo; echo "== ramp: new clients, ${STEP_SECONDS}s per rate, a rate holds with ≤ ${MAX_DROP}% drops"
+    echo; echo "== ramp: new clients, ${STEP_SECONDS}s per rate, a rate holds with ≤ ${MAX_DROP}% drops$([ "$RAMP_MACS" != 1000000 ] && echo ", clients drawn from $RAMP_MACS MACs")"
     sustained=0 limit=""
     for rate in $RATES; do
-      if [ $((rate * STEP_SECONDS)) -gt "$POOL_SIZE" ]; then
-        echo "── $rate/s: skipped, $((rate * STEP_SECONDS)) clients would not fit in the pool (raise POOL_SIZE or lower STEP_SECONDS)"
+      clients=$((rate * STEP_SECONDS < RAMP_MACS ? rate * STEP_SECONDS : RAMP_MACS))
+      if [ "$clients" -gt "$POOL_SIZE" ]; then
+        echo "── $rate/s: skipped, $clients clients would not fit in the pool (raise POOL_SIZE or lower STEP_SECONDS)"
         continue
       fi
-      run_step "$rate new clients/s" "ramp-$rate" -r "$rate" -R 1000000 -p "$STEP_SECONDS" -t "$STEP_SECONDS" -W 2000000
+      run_step "$rate new clients/s" "ramp-$rate" -r "$rate" -R "$RAMP_MACS" -p "$STEP_SECONDS" -t "$STEP_SECONDS" -W 2000000
       case "$verdict" in
         ok) sustained=$rate ;;
         crashed) limit=$rate; fail=1; break ;;

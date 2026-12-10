@@ -64,18 +64,22 @@ defmodule Shatter.Network.Listener do
 
   # ── Private ────────────────────────────────────────────────────────────────
 
-  # DISCOVER and REQUEST go to the exchange for their {xid, chaddr} if one is
-  # waiting. Anything else a server acts on — DISCOVER, REQUEST (renewal,
-  # reboot), DECLINE, RELEASE, INFORM — gets a handler of its own.
+  # A client has at most one exchange (see RequestHandler), registered under its
+  # chaddr with the exchange's xid. Every DISCOVER from a client with an
+  # exchange goes to it (a retransmission, or a new xid that supersedes it); a
+  # REQUEST only if it carries the exchange's xid. Anything else a server acts
+  # on — DISCOVER, REQUEST (renewal, reboot, or for a superseded exchange),
+  # DECLINE, RELEASE, INFORM — gets a handler of its own.
   @exchange_types [1, 3]
   @handled_types [1, 3, 4, 7, 8]
 
   defp dispatch(packet, client, state) do
     type = message_type(packet)
+    xid = packet.xid
 
     case type in @exchange_types and Registry.lookup(state.handler_registry, RequestHandler.key(packet)) do
       [{pid, _}] when type == 1 -> GenServer.cast(pid, {:discover, packet})
-      [{pid, _}] when type == 3 -> GenServer.cast(pid, {:request, packet})
+      [{pid, ^xid}] when type == 3 -> GenServer.cast(pid, {:request, packet})
       _ when type in @handled_types -> start_handler(packet, client, state)
       _ -> :ok
     end

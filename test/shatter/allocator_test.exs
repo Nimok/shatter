@@ -275,4 +275,93 @@ defmodule Shatter.AllocatorTest do
     assert length(Enum.uniq(ips)) == 200
     refute Enum.any?(ips, &MapSet.member?(held_ips, &1))
   end
+
+  # ── One MAC: the per-MAC lock and the dirty-read-then-verify lookup ────────
+
+  # Like every node of a cluster answering one broadcast DISCOVER, or several
+  # exchanges of one client. Each call asks for a different address, so only
+  # the existing-lease lookup, under the per-MAC lock, can make them agree.
+  test "concurrent allocations for one MAC all offer it the same address, from one lease record" do
+    setup_big_pool()
+
+    for round <- 1..10 do
+      mac = <<0xBE, 0xEF, round::32>>
+      requested = for i <- 0..39, do: Pool.ip_at(@big_pool, round * 100 + i)
+      results = together(for ip <- requested, do: fn -> Allocator.allocate(mac, @big_pool, requested_ip: ip) end)
+
+      assert [{:ok, %{ip: ip}}] = Enum.uniq_by(results, fn {:ok, lease} -> lease.ip end)
+      assert [{:leases, ^ip, ^mac, _, :offered, _, _, _, _}] = :mnesia.dirty_index_read(:leases, mac, :mac)
+    end
+  end
+
+  # The lookup reads the mac index dirty: a transactional index_read would
+  # read-lock the whole table and wait for every allocation in flight.
+  test "looking up a client's lease does not wait for another client's uncommitted write" do
+    {:ok, %{ip: ip}} = Allocator.allocate(@mac, @pool)
+    blocker = hold_uncommitted({:leases, {192, 168, 1, 102}, @other_mac, DateTime.add(DateTime.utc_now(), 600, :second), :offered, nil, nil, nil, node()})
+
+    task = Task.async(fn -> Allocator.allocate(@mac, @pool) end)
+    assert {:ok, {:ok, %{ip: ^ip, mac: @mac}}} = Task.yield(task, 1_000)
+
+    release(blocker)
+  end
+
+  # The dirty read only picks candidates; the record re-read under its write
+  # lock decides. Here the record moves to another MAC between the two.
+  test "a candidate taken over by another MAC before the locked re-read is not offered" do
+    {:ok, %{ip: ip}} = Allocator.allocate(@mac, @pool)
+    blocker = hold_uncommitted({:leases, ip, @other_mac, DateTime.add(DateTime.utc_now(), 600, :second), :bound, nil, nil, nil, node()})
+    assert [{:leases, ^ip, @mac, _, _, _, _, _, _}] = :mnesia.dirty_read(:leases, ip)
+
+    task = Task.async(fn -> Allocator.allocate(@mac, @pool) end)
+    assert Task.yield(task, 200) == nil, "allocate should wait for the record lock"
+    release(blocker)
+
+    assert {:ok, %{ip: new_ip, mac: @mac}} = Task.await(task)
+    assert new_ip != ip
+    assert {:ok, %{mac: @other_mac, state: :bound}} = Store.get_lease_by_ip(ip)
+  end
+
+  # A transaction that writes `record` and holds it, uncommitted, until `release/1`.
+  defp hold_uncommitted(record) do
+    test_pid = self()
+
+    pid =
+      spawn_link(fn ->
+        {:atomic, :ok} =
+          :mnesia.transaction(fn ->
+            :ok = :mnesia.write(record)
+            send(test_pid, {:written, self()})
+            receive do: (:commit -> :ok)
+          end)
+
+        send(test_pid, {:committed, self()})
+      end)
+
+    assert_receive {:written, ^pid}
+    pid
+  end
+
+  defp release(pid) do
+    send(pid, :commit)
+    assert_receive {:committed, ^pid}
+  end
+
+  # Runs `funs` in separate processes released at the same moment; their results in order.
+  defp together(funs) do
+    parent = self()
+
+    pids =
+      for {fun, i} <- Enum.with_index(funs) do
+        spawn_link(fn ->
+          receive do: (:go -> send(parent, {:result, i, fun.()}))
+        end)
+      end
+
+    Enum.each(pids, &send(&1, :go))
+
+    for i <- 0..(length(pids) - 1) do
+      receive do: ({:result, ^i, result} -> result)
+    end
+  end
 end

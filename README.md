@@ -31,7 +31,7 @@ Shatter.Application
 - `Shatter.Pool` — pool struct with IP range enumeration
 - `Shatter.Store` — Mnesia layer; all reads and writes go through here
 - `Shatter.Allocator` — lease decisions, each in one Mnesia transaction: find-or-allocate (honouring a requested IP), bind, renew, release, decline
-- `Shatter.Network.RequestHandler` — a DISCOVER starts an exchange (OFFER, then wait for the REQUEST); every other message is answered once from the store
+- `Shatter.Network.RequestHandler` — a DISCOVER starts an exchange (OFFER, then wait for the REQUEST); every other message is answered once from the store. A client has at most one exchange per node: a DISCOVER with a new `xid` supersedes the one in progress
 
 ## DHCP behaviour
 
@@ -255,13 +255,14 @@ e2e/load.sh                          # ramp, storm, renew: ~5-10 min
 e2e/load.sh ramp                     # one scenario
 RATES="100 200 300" STEP_SECONDS=30 e2e/load.sh ramp
 STORM_CLIENTS=500 e2e/load.sh storm
+RATES=400 RAMP_MACS=1000 e2e/load.sh ramp   # the same 1,000 clients over and over
 ```
 
 **Setup.** One Shatter node and `perfdhcp` sit on the Docker network `shatter-load` (`10.79.0.0/16`). `perfdhcp` acts as a DHCP relay: every request carries `giaddr` set to its own address, so Shatter answers by unicast to port 67, and one container can simulate any number of clients with distinct MACs. The pool is a relay pool of up to 65,279 addresses on that `/16`. Each step starts a fresh server, with an empty Mnesia, so a collapse in one step does not affect the next. The server's memory is capped without swap (`MEM`, default `3g`), so a runaway server is OOM-killed instead of starving the Docker VM.
 
 | Scenario | What it does |
 |----------|--------------|
-| `ramp` | New clients (full DORA) at each rate in `RATES`, `STEP_SECONDS` each. Stops at the first rate with more than `MAX_DROP` % (default 1) unanswered packets, and reports the highest rate that held |
+| `ramp` | New clients (full DORA) at each rate in `RATES`, `STEP_SECONDS` each. Stops at the first rate with more than `MAX_DROP` % (default 1) unanswered packets, and reports the highest rate that held. `RAMP_MACS` (default 1,000,000) is how many MACs `perfdhcp` draws its clients from (`-R`): set low, the same clients come back again and again, each DORA finding its existing lease |
 | `storm` | `STORM_CLIENTS` clients start at once, retransmitting with back-off until all are bound (perfdhcp's avalanche scenario), as after a power cut. Fails if they are not all bound within `STORM_SECONDS` |
 | `renew` | `RENEW_RATE` new clients/s plus `RENEW_PERCENT` % as many renewals of leases already granted |
 

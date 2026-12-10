@@ -29,6 +29,22 @@ defmodule Shatter.Allocator do
   Every function that writes checks, inside its transaction, that the pool
   still exists: a pool deleted mid-exchange gets `{:error, :no_pool}`.
 
+  ## One client, one address
+
+  `allocate/3` first takes a cluster-wide lock on the client's MAC (a Mnesia
+  global lock on every node holding a `:leases` replica), so allocations for
+  one MAC run one after another, on one node or on several. Every node answers
+  a broadcast DISCOVER, and without the lock two nodes could each find no
+  lease for the client and offer it different addresses. With it, a client is
+  never offered two addresses and never has two lease records. Allocations
+  for different MACs do not contend on it.
+
+  Under that lock the client's lease is looked up with a dirty read of the
+  `mac` index, which takes no lock: a transactional index read would lock the
+  whole table against every other allocation in flight. The dirty read only
+  names candidates. Each is read again under its record's write lock, and
+  only that read decides whether it is still this MAC's active lease.
+
   Every successful call emits a `Shatter.Telemetry` lease event (`:offered`,
   `:granted`, `:released`, `:declined`), and an error from `allocate/3`,
   `bind/4` or `renew/4` emits `:allocation_failed`. Transactions run through
@@ -60,13 +76,10 @@ defmodule Shatter.Allocator do
     transaction(fn ->
       now = DateTime.utc_now()
       ensure_pool!(pool)
+      lock_mac(mac)
 
       case find_active_lease(mac, pool, now) do
         {:ok, lease} ->
-          # Nothing to write, but take the write lock anyway: Mnesia checks
-          # majority on write locks, so a node in a minority partition offers
-          # nothing at all, not even a client's existing lease.
-          :mnesia.lock({:record, :leases, lease.ip}, :write)
           lease
 
         :error ->
@@ -217,18 +230,37 @@ defmodule Shatter.Allocator do
     }
   end
 
+  # Serialises allocations for one MAC across the cluster: every node answers
+  # a broadcast DISCOVER, and they must all offer the client the same address
+  # rather than each write a record of its own. The lock is taken on every node
+  # that holds a `:leases` replica, and Mnesia releases it on a node only once
+  # that node has applied the commit, so the holder sees what the previous
+  # holder wrote and `find_active_lease/3` can read the mac index dirty.
+  # Different MACs never contend. It is not the majority check: the record
+  # write locks that follow are.
+  defp lock_mac(mac), do: :mnesia.lock({:global, {__MODULE__, :mac, mac}, :mnesia.table_info(:leases, :where_to_write)}, :write)
+
   # Only a lease inside this pool's range counts: a client that moved to another
   # subnet must not be handed back an address from its old pool.
+  #
+  # A transactional index_read would read-lock the whole `:leases` table, which
+  # conflicts with every allocation in flight. So the index is read dirty, under
+  # `lock_mac/1`, and only picks candidates: each is read again under its
+  # record write lock, newest first, and returned only if it is still this
+  # MAC's and active. The write lock is also what makes a node in a minority
+  # partition offer nothing at all, not even a client's existing lease: Mnesia
+  # checks majority on write locks.
   defp find_active_lease(mac, %Pool{} = pool, now) do
-    active =
-      :mnesia.index_read(:leases, mac, :mac)
-      |> Enum.map(&record_to_lease/1)
-      |> Enum.filter(&(Lease.active?(&1, now) and Pool.contains?(pool, &1.ip)))
-
-    case active do
-      [] -> :error
-      leases -> {:ok, Enum.max_by(leases, & &1.expires_at, DateTime)}
-    end
+    :mnesia.dirty_index_read(:leases, mac, :mac)
+    |> Enum.map(&record_to_lease/1)
+    |> Enum.filter(&(Lease.active?(&1, now) and Pool.contains?(pool, &1.ip)))
+    |> Enum.sort_by(& &1.expires_at, {:desc, DateTime})
+    |> Enum.find_value(:error, fn %Lease{ip: ip} ->
+      case read(ip, :write) do
+        %Lease{mac: ^mac} = lease -> if Lease.active?(lease, now), do: {:ok, lease}
+        _ -> nil
+      end
+    end)
   end
 
   defp requested_free_ip(_pool, nil, _now), do: nil
@@ -343,8 +375,8 @@ defmodule Shatter.Allocator do
 
   defp on_ok(result, _fun), do: result
 
-  defp read(ip) do
-    case :mnesia.read(:leases, ip) do
+  defp read(ip, lock \\ :read) do
+    case :mnesia.read(:leases, ip, lock) do
       [record] -> record_to_lease(record)
       [] -> nil
     end

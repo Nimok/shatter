@@ -2,11 +2,34 @@ defmodule Shatter.Network.RequestHandler do
   @moduledoc """
   One process per client message that needs work, started by the listener.
 
-    * DHCPDISCOVER starts an *exchange*: the handler registers under `key/1`,
+    * DHCPDISCOVER starts an *exchange*: the handler registers under `key/1`
+      (the client's hardware address) with the exchange's xid as the value,
       sends an OFFER and waits for the client's REQUEST (SELECTING).
     * Every other message (a REQUEST with no exchange waiting for it, DECLINE,
       RELEASE, INFORM) is handled *one-shot*: answered from the store, then the
       process stops. One-shot handlers do not register.
+
+  ## One exchange per client
+
+  A client has at most one exchange on a node. The listener hands every
+  DISCOVER from a client with an exchange to that exchange's handler:
+
+    * the same xid is a retransmission: the OFFER is sent again;
+    * a new xid *supersedes* the exchange: the client started over, so the
+      handler takes the new xid and makes a new offer (normally the same
+      address, found by `Shatter.Allocator.allocate/3` as the client's active
+      lease). The superseded exchange ends without withdrawing its offer,
+      which the new one has just made again.
+
+  A REQUEST goes to the exchange only if it carries the exchange's xid. A
+  REQUEST for a superseded exchange is handled like one with no exchange
+  waiting (SELECTING after the exchange ended), and the newest exchange keeps
+  the client.
+
+  Running several exchanges for one client side by side would only make them
+  contend for the same lease record. Allocations for one client on different
+  nodes (every node answers a broadcast DISCOVER) are serialised by the
+  allocator's per-MAC lock instead.
 
   Lease decisions are made by `Shatter.Allocator`, each in one transaction.
   """
@@ -31,11 +54,11 @@ defmodule Shatter.Network.RequestHandler do
   end
 
   @doc """
-  Registry key for the exchange a packet belongs to. `xid` is chosen by the
-  client, so it is only unique together with the client's hardware address.
+  Registry key of the client's exchange: its hardware address. The registered
+  value is the xid of the exchange in progress.
   """
-  @spec key(map()) :: {non_neg_integer(), binary()}
-  def key(packet), do: {packet.xid, trim_chaddr(packet)}
+  @spec key(map()) :: binary()
+  def key(packet), do: trim_chaddr(packet)
 
   @impl true
   def init(opts) do
@@ -46,6 +69,7 @@ defmodule Shatter.Network.RequestHandler do
       socket: Keyword.fetch!(opts, :socket),
       client: Keyword.fetch!(opts, :client),
       packet: packet,
+      registry: handler_registry,
       lease: nil,
       pool: nil,
       offer: nil,
@@ -58,16 +82,19 @@ defmodule Shatter.Network.RequestHandler do
     Logger.metadata(mac: Telemetry.format_mac(trim_chaddr(packet)), node: node())
     Logger.debug("DHCP: #{type_name(message_type(packet))} received, xid #{packet.xid}")
 
-    cond do
-      message_type(packet) != @discover ->
-        {:ok, state, {:continue, :one_shot}}
+    if message_type(packet) != @discover do
+      {:ok, state, {:continue, :one_shot}}
+    else
+      case Registry.register(handler_registry, key(packet), packet.xid) do
+        {:ok, _} ->
+          {:ok, state, {:continue, :send_offer}}
 
-      match?({:ok, _}, Registry.register(handler_registry, key(packet), :handler)) ->
-        {:ok, state, {:continue, :send_offer}}
-
-      true ->
-        # Another handler owns this exchange already (a retransmission raced it).
-        :ignore
+        # The client has an exchange already (the listener raced it): that
+        # exchange takes this DISCOVER.
+        {:error, {:already_registered, pid}} ->
+          GenServer.cast(pid, {:discover, packet})
+          :ignore
+      end
     end
   end
 
@@ -78,6 +105,9 @@ defmodule Shatter.Network.RequestHandler do
     with {:ok, pool} <- Store.find_pool_for_giaddr(discover.giaddr),
          {:ok, lease} <- Allocator.allocate(trim_chaddr(discover), pool, [{:requested_ip, ip_option(discover, 50)} | client_opts(discover)]) do
       put_ip(lease.ip)
+      # A superseded exchange offered another address (the client moved to
+      # another network, say): that offer is withdrawn, not left to lapse.
+      if state.lease && state.lease.ip != lease.ip, do: withdraw_offer(state)
       offer = Reply.offer(discover, lease, pool, state.server_ip)
       send_reply(state, discover, offer)
       Logger.info("DHCP: OFFER sent")
@@ -86,11 +116,11 @@ defmodule Shatter.Network.RequestHandler do
     else
       {:error, :no_pool} ->
         Logger.debug("DHCP: no pool for giaddr #{:inet.ntoa(discover.giaddr)}; DISCOVER ignored")
-        {:stop, :normal, state}
+        finish(state)
 
       {:error, reason} ->
         Logger.warning("DHCP handler: no offer for xid #{discover.xid}: #{inspect(reason)}")
-        {:stop, :normal, state}
+        finish(state)
     end
   end
 
@@ -101,9 +131,27 @@ defmodule Shatter.Network.RequestHandler do
 
   # A retransmitted DISCOVER means the client never saw our OFFER: send it again.
   @impl true
-  def handle_cast({:discover, discover}, state) do
+  def handle_cast({:discover, %{xid: xid} = discover}, %{packet: %{xid: xid}} = state) do
     send_reply(state, discover, state.offer)
     Logger.debug("DHCP: DISCOVER retransmitted, OFFER resent")
+    {:noreply, state, state.timeout}
+  end
+
+  # A DISCOVER with a new xid: the client started over. Its new exchange
+  # supersedes this one, in this process: the current offer is not withdrawn,
+  # since allocating again finds it as the client's active lease and offers it
+  # again. From now on the listener routes only the new xid's REQUEST here.
+  def handle_cast({:discover, discover}, state) do
+    Logger.debug("DHCP: DISCOVER with new xid #{discover.xid}; exchange for xid #{state.packet.xid} superseded")
+    {_, _} = Registry.update_value(state.registry, key(discover), fn _ -> discover.xid end)
+    {:noreply, %{state | packet: discover}, {:continue, :send_offer}}
+  end
+
+  # A REQUEST for a superseded exchange, sent here before the listener saw the
+  # new xid: answered as a REQUEST with no exchange waiting would be. This
+  # exchange goes on.
+  def handle_cast({:request, %{xid: xid} = request}, %{packet: %{xid: current}} = state) when xid != current do
+    handle_message(@request, request, state)
     {:noreply, state, state.timeout}
   end
 
@@ -123,14 +171,14 @@ defmodule Shatter.Network.RequestHandler do
         grant(state, request, state.pool, Allocator.bind(trim_chaddr(request), state.lease.ip, state.pool, client_opts(request)))
     end
 
-    {:stop, :normal, state}
+    finish(state)
   end
 
   @impl true
   def handle_info(:timeout, state) do
     Logger.debug("DHCP: no REQUEST within #{state.timeout} ms; exchange ended, offer withdrawn")
     withdraw_offer(state)
-    {:stop, :normal, state}
+    finish(state)
   end
 
   def handle_info(_message, state), do: {:noreply, state, state.timeout}
@@ -268,6 +316,34 @@ defmodule Shatter.Network.RequestHandler do
   defp inform_pool(%{giaddr: giaddr}), do: Store.find_pool_for_giaddr(giaddr)
 
   # ── Helpers ────────────────────────────────────────────────────────────────
+
+  # Ends the exchange. It unregisters first, so the listener starts a new
+  # handler for whatever the client sends next, then takes care of what the
+  # listener routed here before that, which would otherwise be lost with the
+  # process: a DISCOVER starts the client's next exchange in this process
+  # (e.g. a client that DISCOVERs again right after its ACK), a REQUEST is
+  # answered as one with no exchange waiting.
+  defp finish(state) do
+    Registry.unregister(state.registry, key(state.packet))
+
+    receive do
+      {:"$gen_cast", {:discover, discover}} ->
+        case Registry.register(state.registry, key(discover), discover.xid) do
+          {:ok, _} ->
+            {:noreply, %{state | packet: discover, lease: nil, pool: nil, offer: nil}, {:continue, :send_offer}}
+
+          {:error, {:already_registered, pid}} ->
+            GenServer.cast(pid, {:discover, discover})
+            finish(state)
+        end
+
+      {:"$gen_cast", {:request, request}} ->
+        handle_message(@request, request, state)
+        finish(state)
+    after
+      0 -> {:stop, :normal, state}
+    end
+  end
 
   defp withdraw_offer(%{lease: %{ip: ip}, packet: discover}) do
     case Allocator.withdraw_offer(trim_chaddr(discover), ip) do

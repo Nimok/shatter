@@ -126,6 +126,20 @@ defmodule Shatter.Test.OnPeer do
 
   def allocate(mac), do: Allocator.allocate(mac, @pool)
 
+  @doc """
+  Allocates for every MAC in `macs` at once, one process each, starting at
+  `start_at` (`System.os_time(:millisecond)`; the peers share the host's
+  clock), so several nodes can be made to allocate for the same MACs together.
+  Returns `[{mac, result}]`.
+  """
+  def allocate_together(macs, start_at) do
+    Process.sleep(max(start_at - System.os_time(:millisecond), 0))
+
+    macs
+    |> Enum.map(&Task.async(fn -> {&1, Allocator.allocate(&1, @pool)} end))
+    |> Task.await_many(30_000)
+  end
+
   def lease_macs do
     {:ok, leases} = Store.list_leases()
     leases |> Enum.map(& &1.mac) |> Enum.sort()
