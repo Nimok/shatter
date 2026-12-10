@@ -146,9 +146,13 @@ defmodule Shatter.Test.OnPeer do
     {conn.status, Jason.decode!(conn.resp_body)}
   end
 
+  # Returns the error instead of crashing while the tables are being
+  # (re)loaded, e.g. just after a partition heals, so `eventually` retries.
   def lease_macs do
-    {:ok, leases} = Store.list_leases()
-    leases |> Enum.map(& &1.mac) |> Enum.sort()
+    case Store.list_leases() do
+      {:ok, leases} -> leases |> Enum.map(& &1.mac) |> Enum.sort()
+      error -> error
+    end
   end
 
   @doc "Starts collecting Shatter telemetry events on this node (see `telemetry_events/0`)."
