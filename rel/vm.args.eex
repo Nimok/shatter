@@ -1,0 +1,8 @@
+## Flags for the release VM (see https://www.erlang.org/doc/man/erl.html).
+## -name/-sname/-setcookie come from RELEASE_NODE, RELEASE_DISTRIBUTION and
+## RELEASE_COOKIE; do not set them here.
+
+## Shatter heals partitions itself (Shatter.Cluster.Healer). With the default
+## prevent_overlapping_partitions=true, :global would disconnect healthy nodes
+## from each other while a partition heals, splitting the majority as well.
+-kernel prevent_overlapping_partitions false

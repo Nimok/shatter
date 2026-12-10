@@ -15,18 +15,19 @@ defmodule Shatter.Network.Listener do
     {handler_sup, opts} = Keyword.pop(opts, :handler_supervisor, HandlerSupervisor)
     {handler_reg, opts} = Keyword.pop(opts, :handler_registry, HandlerRegistry)
     {handler_timeout, opts} = Keyword.pop(opts, :handler_timeout, nil)
-    GenServer.start_link(__MODULE__, {port, handler_sup, handler_reg, handler_timeout}, opts)
+    {server_ip, opts} = Keyword.pop(opts, :server_ip, nil)
+    GenServer.start_link(__MODULE__, {port, handler_sup, handler_reg, handler_timeout, server_ip}, opts)
   end
 
   @spec port(GenServer.server()) :: :inet.port_number()
   def port(server), do: GenServer.call(server, :port)
 
   @impl true
-  def init({port, handler_sup, handler_reg, handler_timeout}) do
+  def init({port, handler_sup, handler_reg, handler_timeout, server_ip}) do
     case :gen_udp.open(port, [:binary, active: :once, broadcast: true, reuseaddr: true]) do
       {:ok, socket} ->
         {:ok, actual_port} = :inet.port(socket)
-        {:ok, %{socket: socket, port: actual_port, handler_supervisor: handler_sup, handler_registry: handler_reg, handler_timeout: handler_timeout, server_ip: compute_server_ip()}}
+        {:ok, %{socket: socket, port: actual_port, handler_supervisor: handler_sup, handler_registry: handler_reg, handler_timeout: handler_timeout, server_ip: server_ip || compute_server_ip()}}
 
       {:error, :eacces} ->
         Logger.error("DHCP listener: permission denied on port #{port} — run as root or set config :shatter, :dhcp_port to a port > 1024")
@@ -63,27 +64,33 @@ defmodule Shatter.Network.Listener do
 
   # ── Private ────────────────────────────────────────────────────────────────
 
+  # DISCOVER and REQUEST go to the exchange for their {xid, chaddr} if one is
+  # waiting. Anything else a server acts on — DISCOVER, REQUEST (renewal,
+  # reboot), DECLINE, RELEASE, INFORM — gets a handler of its own.
+  @exchange_types [1, 3]
+  @handled_types [1, 3, 4, 7, 8]
+
   defp dispatch(packet, client, state) do
-    case message_type(packet) do
-      1 ->
-        handler_opts =
-          [socket: state.socket, client: client, packet: packet,
-           handler_registry: state.handler_registry, server_ip: state.server_ip] ++
-            if state.handler_timeout, do: [timeout: state.handler_timeout], else: []
+    type = message_type(packet)
 
-        case DynamicSupervisor.start_child(state.handler_supervisor, {RequestHandler, handler_opts}) do
-          {:ok, _} -> :ok
-          {:error, reason} -> Logger.warning("DHCP listener: failed to start handler for xid #{packet.xid}: #{inspect(reason)}")
-        end
+    case type in @exchange_types and Registry.lookup(state.handler_registry, RequestHandler.key(packet)) do
+      [{pid, _}] when type == 1 -> GenServer.cast(pid, {:discover, packet})
+      [{pid, _}] when type == 3 -> GenServer.cast(pid, {:request, packet})
+      _ when type in @handled_types -> start_handler(packet, client, state)
+      _ -> :ok
+    end
+  end
 
-      3 ->
-        case Registry.lookup(state.handler_registry, packet.xid) do
-          [{pid, _}] -> GenServer.cast(pid, {:request, packet})
-          [] -> :ok
-        end
+  defp start_handler(packet, client, state) do
+    handler_opts =
+      [socket: state.socket, client: client, packet: packet,
+       handler_registry: state.handler_registry, server_ip: state.server_ip] ++
+        if state.handler_timeout, do: [timeout: state.handler_timeout], else: []
 
-      _ ->
-        :ok
+    case DynamicSupervisor.start_child(state.handler_supervisor, {RequestHandler, handler_opts}) do
+      {:ok, _} -> :ok
+      :ignore -> :ok
+      {:error, reason} -> Logger.warning("DHCP listener: failed to start handler for xid #{packet.xid}: #{inspect(reason)}")
     end
   end
 
