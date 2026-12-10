@@ -82,22 +82,27 @@ defmodule Shatter.Telemetry do
   end
 
   @spec lease_offered(Lease.t()) :: :ok
-  def lease_offered(%Lease{} = l), do: emit([:shatter, :lease, :offered], %{ip: l.ip, mac: l.mac, node: l.granted_by_node})
+  def lease_offered(%Lease{} = l),
+    do: emit([:shatter, :lease, :offered], %{ip: l.ip, mac: l.mac, node: l.granted_by_node})
 
   @spec lease_granted(Lease.t()) :: :ok
-  def lease_granted(%Lease{} = l), do: emit([:shatter, :lease, :granted], %{ip: l.ip, mac: l.mac, node: l.granted_by_node})
+  def lease_granted(%Lease{} = l),
+    do: emit([:shatter, :lease, :granted], %{ip: l.ip, mac: l.mac, node: l.granted_by_node})
 
   @spec lease_released(Lease.t()) :: :ok
-  def lease_released(%Lease{} = l), do: emit([:shatter, :lease, :released], %{ip: l.ip, mac: l.mac})
+  def lease_released(%Lease{} = l),
+    do: emit([:shatter, :lease, :released], %{ip: l.ip, mac: l.mac})
 
   @spec lease_declined(Lease.t()) :: :ok
-  def lease_declined(%Lease{} = l), do: emit([:shatter, :lease, :declined], %{ip: l.ip, mac: l.mac})
+  def lease_declined(%Lease{} = l),
+    do: emit([:shatter, :lease, :declined], %{ip: l.ip, mac: l.mac})
 
   @spec lease_expired(Lease.t()) :: :ok
   def lease_expired(%Lease{} = l), do: emit([:shatter, :lease, :expired], %{ip: l.ip, mac: l.mac})
 
   @spec allocation_failed(binary(), term()) :: :ok
-  def allocation_failed(mac, reason), do: emit([:shatter, :lease, :allocation_failed], %{mac: mac, reason: reason})
+  def allocation_failed(mac, reason),
+    do: emit([:shatter, :lease, :allocation_failed], %{mac: mac, reason: reason})
 
   @spec node_up(node()) :: :ok
   def node_up(node), do: emit([:shatter, :cluster, :node_up], %{node: node})
@@ -113,7 +118,8 @@ defmodule Shatter.Telemetry do
 
   @doc ~S'Formats a hardware address as lowercase colon-separated hex: `"aa:bb:cc:dd:ee:ff"`.'
   @spec format_mac(binary()) :: String.t()
-  def format_mac(mac) when is_binary(mac), do: Enum.map_join(:binary.bin_to_list(mac), ":", &Base.encode16(<<&1>>, case: :lower))
+  def format_mac(mac) when is_binary(mac),
+    do: Enum.map_join(:binary.bin_to_list(mac), ":", &Base.encode16(<<&1>>, case: :lower))
 
   defp emit(event, metadata), do: :telemetry.execute(event, @measurements, metadata)
 end

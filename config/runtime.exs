@@ -42,7 +42,8 @@ if config_env() != :test do
     |> String.split(",", trim: true)
     |> Enum.map(&(&1 |> String.trim() |> String.to_atom()))
 
-  strategy = System.get_env("SHATTER_CLUSTER_STRATEGY") || if(hosts != [], do: "epmd", else: "gossip")
+  strategy =
+    System.get_env("SHATTER_CLUSTER_STRATEGY") || if(hosts != [], do: "epmd", else: "gossip")
 
   topologies =
     case strategy do

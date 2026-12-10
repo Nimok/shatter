@@ -37,7 +37,9 @@ defmodule Shatter.LeaseReaper do
 
   @impl true
   def init(opts) do
-    configured = Application.get_env(:shatter, __MODULE__, []) |> Keyword.get(:interval_ms, @default_interval_ms)
+    configured =
+      Application.get_env(:shatter, __MODULE__, [])
+      |> Keyword.get(:interval_ms, @default_interval_ms)
 
     state = %{
       interval_ms: Keyword.get(opts, :interval_ms, configured),

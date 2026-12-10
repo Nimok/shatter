@@ -41,12 +41,14 @@ defmodule Shatter.Cluster.ClusterTest do
   defp status(peer), do: call(peer, Shatter.Store, :mnesia_status, [])
   defp sorted_nodes(peers), do: peers |> Enum.map(& &1.node) |> Enum.sort()
 
-  test "three nodes started together form one cluster with disc copies and majority on every node", ctx do
+  test "three nodes started together form one cluster with disc copies and majority on every node",
+       ctx do
     [n1, n2, n3] = peers = start_cluster(ctx, [:n1, :n2, :n3])
     all = sorted_nodes(peers)
 
     for peer <- peers do
-      assert call(peer, OnPeer, :table_info, [:disc_copies]) |> Map.new(fn {t, ns} -> {t, Enum.sort(ns)} end) ==
+      assert call(peer, OnPeer, :table_info, [:disc_copies])
+             |> Map.new(fn {t, ns} -> {t, Enum.sort(ns)} end) ==
                %{leases: all, pools: all}
 
       assert call(peer, OnPeer, :table_info, [:majority]) == %{leases: true, pools: true}
@@ -116,6 +118,7 @@ defmodule Shatter.Cluster.ClusterTest do
 
     events = call(n3, OnPeer, :telemetry_events, [])
     assert {[:shatter, :partition, :quorum_lost], %{}} in events
+
     assert {[:shatter, :lease, :allocation_failed], %{mac: "mac-minority", reason: :no_majority}} in events
 
     # Heal: the nodes accept each other again and reconnect. Nothing else.
@@ -123,10 +126,17 @@ defmodule Shatter.Cluster.ClusterTest do
     call(n3, OnPeer, :heal_with, [[n1.node, n2.node]])
     call(n3, OnPeer, :connect, [[n1.node, n2.node]])
 
-    eventually(fn -> status(n3) == :running and call(n3, OnPeer, :lease_macs, []) == ["mac-majority"] end)
-    assert Enum.sort(call(n3, :mnesia, :system_info, [:running_db_nodes])) == sorted_nodes([n1, n2, n3])
+    eventually(fn ->
+      status(n3) == :running and call(n3, OnPeer, :lease_macs, []) == ["mac-majority"]
+    end)
 
-    assert Enum.any?(call(n3, OnPeer, :telemetry_events, []), &match?({[:shatter, :partition, :healed], %{reloaded_from: [_ | _]}}, &1))
+    assert Enum.sort(call(n3, :mnesia, :system_info, [:running_db_nodes])) ==
+             sorted_nodes([n1, n2, n3])
+
+    assert Enum.any?(
+             call(n3, OnPeer, :telemetry_events, []),
+             &match?({[:shatter, :partition, :healed], %{reloaded_from: [_ | _]}}, &1)
+           )
 
     # n3 allocates again, and the majority sees it.
     assert {:ok, %{granted_by_node: granted}} = call(n3, OnPeer, :allocate, ["mac-after-heal"])
@@ -139,7 +149,11 @@ defmodule Shatter.Cluster.ClusterTest do
     assert call(n1, OnPeer, :insert_pool, []) == :ok
 
     Peer.stop(n3)
-    eventually(fn -> status(n1) == :running and length(call(n1, :mnesia, :system_info, [:running_db_nodes])) == 2 end)
+
+    eventually(fn ->
+      status(n1) == :running and length(call(n1, :mnesia, :system_info, [:running_db_nodes])) == 2
+    end)
+
     assert {:ok, _} = call(n1, OnPeer, :allocate, ["mac-two-of-three"])
 
     Peer.stop(n2)
@@ -147,7 +161,8 @@ defmodule Shatter.Cluster.ClusterTest do
     assert call(n1, OnPeer, :allocate, ["mac-one-of-three"]) == {:error, :no_majority}
   end
 
-  test "a restarted node rejoins with its disc data and what the cluster wrote while it was down", ctx do
+  test "a restarted node rejoins with its disc data and what the cluster wrote while it was down",
+       ctx do
     [n1, _n2, n3] = start_cluster(ctx, [:n1, :n2, :n3])
     assert call(n1, OnPeer, :insert_pool, []) == :ok
     assert {:ok, _} = call(n3, OnPeer, :allocate, ["mac-before"])

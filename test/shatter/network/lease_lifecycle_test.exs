@@ -51,7 +51,9 @@ defmodule Shatter.Network.LeaseLifecycleTest do
     start_supervised!({HandlerSupervisor, [name: sup]})
 
     listener =
-      start_supervised!({Listener, port: 0, handler_supervisor: sup, handler_registry: reg, server_ip: @server_ip})
+      start_supervised!(
+        {Listener, port: 0, handler_supervisor: sup, handler_registry: reg, server_ip: @server_ip}
+      )
 
     {:ok, client} = :gen_udp.open(0, [:binary, active: true])
     on_exit(fn -> :gen_udp.close(client) end)
@@ -66,12 +68,20 @@ defmodule Shatter.Network.LeaseLifecycleTest do
 
     pkt =
       Packet.serialize(%{
-        op: 1, htype: 1, hlen: 6, hops: 0,
-        xid: xid, secs: 0, flags: Keyword.get(opts, :flags, 0),
-        ciaddr: Keyword.get(opts, :ciaddr, @zero), yiaddr: @zero,
-        siaddr: @zero, giaddr: Keyword.get(opts, :giaddr, @zero),
+        op: 1,
+        htype: 1,
+        hlen: 6,
+        hops: 0,
+        xid: xid,
+        secs: 0,
+        flags: Keyword.get(opts, :flags, 0),
+        ciaddr: Keyword.get(opts, :ciaddr, @zero),
+        yiaddr: @zero,
+        siaddr: @zero,
+        giaddr: Keyword.get(opts, :giaddr, @zero),
         chaddr: mac <> :binary.copy(<<0>>, 10),
-        sname: "", file: "",
+        sname: "",
+        file: "",
         options: [{53, type} | Keyword.get(opts, :options, [])]
       })
 
@@ -91,7 +101,8 @@ defmodule Shatter.Network.LeaseLifecycleTest do
 
   defp refute_reply(timeout \\ 200) do
     receive do
-      {:udp, _socket, _ip, _port, data} -> flunk("expected no reply, got #{inspect(Packet.parse(data))}")
+      {:udp, _socket, _ip, _port, data} ->
+        flunk("expected no reply, got #{inspect(Packet.parse(data))}")
     after
       timeout -> :ok
     end
@@ -130,7 +141,13 @@ defmodule Shatter.Network.LeaseLifecycleTest do
     Process.sleep(50)
 
     Enum.reduce_while(1..50, nil, fn _, _ ->
-      if DynamicSupervisor.count_children(sup).active == 0, do: {:halt, :ok}, else: (Process.sleep(10); {:cont, nil})
+      if DynamicSupervisor.count_children(sup).active == 0,
+        do: {:halt, :ok},
+        else:
+          (
+            Process.sleep(10)
+            {:cont, nil}
+          )
     end)
   end
 
@@ -138,7 +155,8 @@ defmodule Shatter.Network.LeaseLifecycleTest do
 
   # ── SELECTING ──────────────────────────────────────────────────────────────
 
-  test "REQUEST for an offer that went to another MAC in the meantime is NAKed and the other lease is kept", ctx do
+  test "REQUEST for an offer that went to another MAC in the meantime is NAKed and the other lease is kept",
+       ctx do
     xid = send_msg(ctx, @discover, @mac_a)
     offer = recv(ctx)
     # The offer expired and the address was given to B before A's REQUEST.
@@ -152,7 +170,8 @@ defmodule Shatter.Network.LeaseLifecycleTest do
     assert %Lease{mac: @mac_b, state: :bound} = lease!(offer.yiaddr)
   end
 
-  test "REQUEST for an offer whose pool was deleted in the meantime is NAKed and nothing is bound", ctx do
+  test "REQUEST for an offer whose pool was deleted in the meantime is NAKed and nothing is bound",
+       ctx do
     xid = send_msg(ctx, @discover, @mac_a)
     offer = recv(ctx)
     :ok = Store.delete_pool(@pool.id)
@@ -177,7 +196,8 @@ defmodule Shatter.Network.LeaseLifecycleTest do
     assert seconds_left(lease) > 86_000
   end
 
-  test "SELECTING REQUEST to us after the exchange ended is verified against the store and ACKed", ctx do
+  test "SELECTING REQUEST to us after the exchange ended is verified against the store and ACKed",
+       ctx do
     send_msg(ctx, @discover, @mac_a)
     offer = recv(ctx)
 
@@ -200,7 +220,8 @@ defmodule Shatter.Network.LeaseLifecycleTest do
 
   # ── INIT-REBOOT ────────────────────────────────────────────────────────────
 
-  test "INIT-REBOOT for the client's own bound lease is ACKed and the lease clock restarts", ctx do
+  test "INIT-REBOOT for the client's own bound lease is ACKed and the lease clock restarts",
+       ctx do
     ip = dora(ctx, @mac_a)
     put_lease(ip, @mac_a, :bound, 10)
 
@@ -214,7 +235,8 @@ defmodule Shatter.Network.LeaseLifecycleTest do
     assert seconds_left(lease!(ip)) > 86_000
   end
 
-  test "INIT-REBOOT for the client's own lapsed lease that nobody took is ACKed and rebound", ctx do
+  test "INIT-REBOOT for the client's own lapsed lease that nobody took is ACKed and rebound",
+       ctx do
     put_lease({10, 0, 0, 105}, @mac_a, :expired, -60)
 
     send_msg(ctx, @request, @mac_a, options: [{50, {10, 0, 0, 105}}])
@@ -244,7 +266,8 @@ defmodule Shatter.Network.LeaseLifecycleTest do
     assert type(nak) == @nak
   end
 
-  test "INIT-REBOOT for an address on the right subnet but outside our range gets no reply (split scope)", ctx do
+  test "INIT-REBOOT for an address on the right subnet but outside our range gets no reply (split scope)",
+       ctx do
     # 10.0.0.200 is on the pool's /24 but outside 10.0.0.100-110: another
     # server on the segment may own it, so a NAK would knock its client off.
     send_msg(ctx, @request, @mac_a, options: [{50, {10, 0, 0, 200}}])
@@ -321,15 +344,28 @@ defmodule Shatter.Network.LeaseLifecycleTest do
     assert %Lease{mac: @mac_b, state: :bound} = lease!(ip)
   end
 
-  test "RENEWING that also carries options 50 and 54 is treated as RENEWING, not INIT-REBOOT", ctx do
+  test "RENEWING that also carries options 50 and 54 is treated as RENEWING, not INIT-REBOOT",
+       ctx do
     # A relayed client's address is in a non-local pool; its unicast renewal
     # arrives with giaddr 0. INIT-REBOOT handling would pick the local pool by
     # giaddr and NAK.
-    relay_pool = %{@pool | id: :relay_pool, range_start: {10, 1, 0, 10}, range_end: {10, 1, 0, 20}, gateway: {10, 1, 0, 1}, local: false}
+    relay_pool = %{
+      @pool
+      | id: :relay_pool,
+        range_start: {10, 1, 0, 10},
+        range_end: {10, 1, 0, 20},
+        gateway: {10, 1, 0, 1},
+        local: false
+    }
+
     :ok = Store.insert_pool(relay_pool)
     put_lease({10, 1, 0, 15}, @mac_a, :bound, 600)
 
-    send_msg(ctx, @request, @mac_a, ciaddr: {10, 1, 0, 15}, options: [{50, {10, 1, 0, 15}}, {54, @server_ip}])
+    send_msg(ctx, @request, @mac_a,
+      ciaddr: {10, 1, 0, 15},
+      options: [{50, {10, 1, 0, 15}}, {54, @server_ip}]
+    )
+
     ack = recv(ctx)
 
     assert type(ack) == @ack
@@ -356,7 +392,8 @@ defmodule Shatter.Network.LeaseLifecycleTest do
 
   # ── RELEASE ────────────────────────────────────────────────────────────────
 
-  test "RELEASE expires the lease and the address can be requested by another client at once", ctx do
+  test "RELEASE expires the lease and the address can be requested by another client at once",
+       ctx do
     ip = dora(ctx, @mac_a)
 
     send_msg(ctx, @release, @mac_a, ciaddr: ip, options: [{54, @server_ip}])
@@ -446,7 +483,8 @@ defmodule Shatter.Network.LeaseLifecycleTest do
   end
 
   # RFC 2131 forbids a NAK in reply to DISCOVER (§4.3.1): offer another address.
-  test "DISCOVER requesting an address held by another MAC is offered a different one, not NAKed", ctx do
+  test "DISCOVER requesting an address held by another MAC is offered a different one, not NAKed",
+       ctx do
     ip = dora(ctx, @mac_b)
 
     send_msg(ctx, @discover, @mac_a, options: [{50, ip}])
@@ -457,7 +495,8 @@ defmodule Shatter.Network.LeaseLifecycleTest do
     assert offer.yiaddr in Pool.ip_range(@pool)
   end
 
-  test "DISCOVER requesting another address while the MAC has an active lease is offered its lease", ctx do
+  test "DISCOVER requesting another address while the MAC has an active lease is offered its lease",
+       ctx do
     ip = dora(ctx, @mac_a)
 
     send_msg(ctx, @discover, @mac_a, options: [{50, {10, 0, 0, 109}}])
@@ -476,9 +515,14 @@ defmodule Shatter.Network.LeaseLifecycleTest do
     offer = recv(ctx)
     assert %Lease{hostname: "laptop", client_id: <<1, _::binary>>} = lease!(offer.yiaddr)
 
-    send_msg(ctx, @request, @mac_a, xid: xid, options: [{50, offer.yiaddr}, {54, @server_ip}, {12, "laptop-2"}])
+    send_msg(ctx, @request, @mac_a,
+      xid: xid,
+      options: [{50, offer.yiaddr}, {54, @server_ip}, {12, "laptop-2"}]
+    )
+
     assert type(recv(ctx)) == @ack
 
-    assert %Lease{state: :bound, hostname: "laptop-2", client_id: <<1>> <> @mac_a} = lease!(offer.yiaddr)
+    assert %Lease{state: :bound, hostname: "laptop-2", client_id: <<1>> <> @mac_a} =
+             lease!(offer.yiaddr)
   end
 end

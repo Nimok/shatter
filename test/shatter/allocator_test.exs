@@ -49,7 +49,13 @@ defmodule Shatter.AllocatorTest do
 
   test "IP of a lease past its expires_at is reallocated to a new MAC, whatever its state" do
     assert {:ok, original} = Allocator.allocate(@mac, @pool)
-    :ok = Store.update_lease(%{original | state: :bound, expires_at: DateTime.add(DateTime.utc_now(), -1, :second)})
+
+    :ok =
+      Store.update_lease(%{
+        original
+        | state: :bound,
+          expires_at: DateTime.add(DateTime.utc_now(), -1, :second)
+      })
 
     new_mac = <<0x11, 0x22, 0x33, 0x44, 0x55, 0x66>>
     assert {:ok, new_lease} = Allocator.allocate(new_mac, @pool)
@@ -59,7 +65,13 @@ defmodule Shatter.AllocatorTest do
 
   test "a MAC whose lease is past its expires_at gets a fresh lease, not the stale one" do
     assert {:ok, original} = Allocator.allocate(@mac, @pool)
-    :ok = Store.update_lease(%{original | state: :bound, expires_at: DateTime.add(DateTime.utc_now(), -1, :second)})
+
+    :ok =
+      Store.update_lease(%{
+        original
+        | state: :bound,
+          expires_at: DateTime.add(DateTime.utc_now(), -1, :second)
+      })
 
     assert {:ok, lease} = Allocator.allocate(@mac, @pool)
     assert lease.state == :offered
@@ -67,7 +79,14 @@ defmodule Shatter.AllocatorTest do
   end
 
   test "an active lease in another pool is not reused for the same MAC" do
-    other_pool = %{@pool | id: :other_pool, range_start: {10, 1, 0, 10}, range_end: {10, 1, 0, 12}, gateway: {10, 1, 0, 1}}
+    other_pool = %{
+      @pool
+      | id: :other_pool,
+        range_start: {10, 1, 0, 10},
+        range_end: {10, 1, 0, 12},
+        gateway: {10, 1, 0, 1}
+    }
+
     :ok = Store.insert_pool(other_pool)
 
     assert {:ok, in_first} = Allocator.allocate(@mac, @pool)
@@ -79,6 +98,7 @@ defmodule Shatter.AllocatorTest do
 
   test "pool exhausted returns error when all IPs are taken" do
     pool_ips = Pool.ip_range(@pool)
+
     pool_ips
     |> Enum.with_index()
     |> Enum.each(fn {_ip, i} ->
@@ -120,7 +140,9 @@ defmodule Shatter.AllocatorTest do
   test "bind restarts the clock on the MAC's own lease and records client details" do
     lease_at({192, 168, 1, 100}, @mac, :offered, 5)
 
-    assert {:ok, lease} = Allocator.bind(@mac, {192, 168, 1, 100}, @pool, hostname: "h", client_id: "c")
+    assert {:ok, lease} =
+             Allocator.bind(@mac, {192, 168, 1, 100}, @pool, hostname: "h", client_id: "c")
+
     assert %{state: :bound, hostname: "h", client_id: "c"} = lease
     assert DateTime.diff(lease.expires_at, DateTime.utc_now()) > 3590
   end
@@ -143,7 +165,10 @@ defmodule Shatter.AllocatorTest do
 
     assert {:error, :not_found} = Allocator.release(@other_mac, lease.ip)
     assert {:ok, %{state: :expired}} = Allocator.release(@mac, lease.ip)
-    assert {:ok, %{ip: ip, mac: @other_mac}} = Allocator.allocate(@other_mac, @pool, requested_ip: lease.ip)
+
+    assert {:ok, %{ip: ip, mac: @other_mac}} =
+             Allocator.allocate(@other_mac, @pool, requested_ip: lease.ip)
+
     assert ip == lease.ip
   end
 
@@ -161,9 +186,15 @@ defmodule Shatter.AllocatorTest do
   end
 
   test "allocate honours a free requested IP and ignores a held or out-of-pool one" do
-    assert {:ok, %{ip: {192, 168, 1, 102}}} = Allocator.allocate(@mac, @pool, requested_ip: {192, 168, 1, 102})
-    assert {:ok, %{ip: {192, 168, 1, 100}}} = Allocator.allocate(@other_mac, @pool, requested_ip: {192, 168, 1, 102})
+    assert {:ok, %{ip: {192, 168, 1, 102}}} =
+             Allocator.allocate(@mac, @pool, requested_ip: {192, 168, 1, 102})
+
+    assert {:ok, %{ip: {192, 168, 1, 100}}} =
+             Allocator.allocate(@other_mac, @pool, requested_ip: {192, 168, 1, 102})
+
     third = <<0xAA, 0, 0, 0, 0, 3>>
-    assert {:ok, %{ip: {192, 168, 1, 101}}} = Allocator.allocate(third, @pool, requested_ip: {10, 0, 0, 1})
+
+    assert {:ok, %{ip: {192, 168, 1, 101}}} =
+             Allocator.allocate(third, @pool, requested_ip: {10, 0, 0, 1})
   end
 end

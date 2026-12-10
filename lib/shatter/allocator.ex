@@ -48,7 +48,9 @@ defmodule Shatter.Allocator do
   `requested_ip:` (DISCOVER option 50) is honoured when the MAC has no active
   lease in the pool and that address is in the pool and free.
   """
-  @spec allocate(binary(), Pool.t(), [{:requested_ip, :inet.ip4_address() | nil} | {atom(), term()}]) ::
+  @spec allocate(binary(), Pool.t(), [
+          {:requested_ip, :inet.ip4_address() | nil} | {atom(), term()}
+        ]) ::
           {:ok, Lease.t()} | {:error, :pool_exhausted} | {:error, term()}
   def allocate(mac, %Pool{} = pool, opts \\ []) do
     transaction(fn ->
@@ -71,7 +73,8 @@ defmodule Shatter.Allocator do
           write(%Lease{
             ip: ip,
             mac: mac,
-            expires_at: DateTime.add(now, min(pool.lease_duration_seconds, offer_hold_seconds()), :second),
+            expires_at:
+              DateTime.add(now, min(pool.lease_duration_seconds, offer_hold_seconds()), :second),
             state: :offered,
             hostname: opts[:hostname],
             client_id: opts[:client_id],
@@ -91,7 +94,8 @@ defmodule Shatter.Allocator do
   """
   @spec bind(binary(), :inet.ip4_address(), Pool.t(), client_opts()) ::
           {:ok, Lease.t()} | {:error, :taken} | {:error, term()}
-  def bind(mac, ip, %Pool{} = pool, opts \\ []), do: mac |> claim(ip, pool, opts, false) |> report(mac, &Telemetry.lease_granted/1)
+  def bind(mac, ip, %Pool{} = pool, opts \\ []),
+    do: mac |> claim(ip, pool, opts, false) |> report(mac, &Telemetry.lease_granted/1)
 
   @doc """
   Extends this MAC's lease on `ip` (RENEWING, REBINDING, INIT-REBOOT).
@@ -103,18 +107,23 @@ defmodule Shatter.Allocator do
   """
   @spec renew(binary(), :inet.ip4_address(), Pool.t(), client_opts()) ::
           {:ok, Lease.t()} | {:error, :taken | :not_found} | {:error, term()}
-  def renew(mac, ip, %Pool{} = pool, opts \\ []), do: mac |> claim(ip, pool, opts, true) |> report(mac, &Telemetry.lease_granted/1)
+  def renew(mac, ip, %Pool{} = pool, opts \\ []),
+    do: mac |> claim(ip, pool, opts, true) |> report(mac, &Telemetry.lease_granted/1)
 
   @doc """
   DHCPRELEASE: marks this MAC's lease on `ip` `:expired`, which frees the
   address at once. `{:error, :not_found}` if the lease there is not this MAC's.
   """
-  @spec release(binary(), :inet.ip4_address()) :: {:ok, Lease.t()} | {:error, :not_found} | {:error, term()}
+  @spec release(binary(), :inet.ip4_address()) ::
+          {:ok, Lease.t()} | {:error, :not_found} | {:error, term()}
   def release(mac, ip) do
     transaction(fn ->
       case read(ip) do
-        %Lease{mac: ^mac, state: state} = lease when state in [:offered, :bound] -> write(%{lease | state: :expired})
-        _ -> :mnesia.abort(:not_found)
+        %Lease{mac: ^mac, state: state} = lease when state in [:offered, :bound] ->
+          write(%{lease | state: :expired})
+
+        _ ->
+          :mnesia.abort(:not_found)
       end
     end)
     |> on_ok(&Telemetry.lease_released/1)
@@ -126,7 +135,8 @@ defmodule Shatter.Allocator do
   addresses out of the pool); the address is then held as `:declined` for one
   lease duration of `pool`. `{:error, :not_found}` otherwise.
   """
-  @spec decline(binary(), :inet.ip4_address(), Pool.t()) :: {:ok, Lease.t()} | {:error, :not_found} | {:error, term()}
+  @spec decline(binary(), :inet.ip4_address(), Pool.t()) ::
+          {:ok, Lease.t()} | {:error, :not_found} | {:error, term()}
   def decline(mac, ip, %Pool{} = pool) do
     transaction(fn ->
       case read(ip) do
@@ -174,9 +184,16 @@ defmodule Shatter.Allocator do
 
         %Lease{} = other ->
           cond do
-            held?(other, now) -> :mnesia.abort(:taken)
-            own_record_required? -> :mnesia.abort(:not_found)
-            true -> write(bound(%Lease{ip: ip, mac: mac, expires_at: now, state: :bound}, pool, opts, now))
+            held?(other, now) ->
+              :mnesia.abort(:taken)
+
+            own_record_required? ->
+              :mnesia.abort(:not_found)
+
+            true ->
+              write(
+                bound(%Lease{ip: ip, mac: mac, expires_at: now, state: :bound}, pool, opts, now)
+              )
           end
 
         nil when own_record_required? ->
@@ -282,10 +299,23 @@ defmodule Shatter.Allocator do
   end
 
   defp lease_record(%Lease{} = l) do
-    {:leases, l.ip, l.mac, l.expires_at, l.state, l.hostname, l.client_id, l.requested_options, l.granted_by_node}
+    {:leases, l.ip, l.mac, l.expires_at, l.state, l.hostname, l.client_id, l.requested_options,
+     l.granted_by_node}
   end
 
-  defp record_to_lease({:leases, ip, mac, expires_at, state, hostname, client_id, requested_options, granted_by_node}) do
-    %Lease{ip: ip, mac: mac, expires_at: expires_at, state: state, hostname: hostname, client_id: client_id, requested_options: requested_options, granted_by_node: granted_by_node}
+  defp record_to_lease(
+         {:leases, ip, mac, expires_at, state, hostname, client_id, requested_options,
+          granted_by_node}
+       ) do
+    %Lease{
+      ip: ip,
+      mac: mac,
+      expires_at: expires_at,
+      state: state,
+      hostname: hostname,
+      client_id: client_id,
+      requested_options: requested_options,
+      granted_by_node: granted_by_node
+    }
   end
 end
