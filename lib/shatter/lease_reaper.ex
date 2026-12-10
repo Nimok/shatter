@@ -9,7 +9,8 @@ defmodule Shatter.LeaseReaper do
   (default 60 s) and can be overridden with the `:interval_ms` start option.
   The next sweep is scheduled only after the current one finishes, so a slow
   sweep never stacks up. A failed (aborted) sweep is logged as a warning and
-  retried at the next interval.
+  retried at the next interval; the leases it deleted before the abort are
+  still reported.
 
   Each deleted lease emits `[:shatter, :lease, :expired]` (see `Shatter.Telemetry`).
   """
@@ -24,7 +25,8 @@ defmodule Shatter.LeaseReaper do
 
   @doc """
   Options: `:name`, `:interval_ms`, and `:delete_fun` (a 1-arity function taking
-  `now`, defaulting to `&Shatter.Store.delete_expired/1`; meant for tests).
+  `now` and returning like `Shatter.Store.delete_expired/1`, which is the
+  default; meant for tests).
   """
   def start_link(opts \\ []) do
     {gen_opts, opts} = Keyword.split(opts, [:name])
@@ -63,13 +65,26 @@ defmodule Shatter.LeaseReaper do
   defp do_sweep(%{delete_fun: delete_fun}) do
     case delete_fun.(DateTime.utc_now()) do
       {:ok, deleted} = ok ->
-        Enum.each(deleted, &Telemetry.lease_expired/1)
-        if deleted != [], do: Logger.debug("LeaseReaper: reclaimed #{length(deleted)} lease(s)")
+        reclaimed(deleted)
         ok
 
-      {:error, reason} = error ->
-        Logger.warning("LeaseReaper: sweep aborted, will retry next interval: #{inspect(reason)}")
-        error
+      # The batches committed before the abort stay deleted: report them.
+      {:error, reason, deleted} ->
+        reclaimed(deleted)
+        aborted(reason)
+
+      {:error, reason} ->
+        aborted(reason)
     end
+  end
+
+  defp reclaimed(deleted) do
+    Enum.each(deleted, &Telemetry.lease_expired/1)
+    if deleted != [], do: Logger.debug("LeaseReaper: reclaimed #{length(deleted)} lease(s)")
+  end
+
+  defp aborted(reason) do
+    Logger.warning("LeaseReaper: sweep aborted, will retry next interval: #{inspect(reason)}")
+    {:error, reason}
   end
 end

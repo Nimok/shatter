@@ -118,6 +118,19 @@ defmodule Shatter.TelemetryTest do
     refute_received {:telemetry, [:shatter, :lease, :expired], _, %{ip: ^live_ip}}
   end
 
+  test "a sweep that aborts partway emits :expired for the leases it did delete" do
+    deleted = %Lease{ip: {10, 0, 0, 210}, mac: @mac, expires_at: DateTime.utc_now(), state: :bound}
+    delete_fun = fn _now -> {:error, :no_majority, [deleted]} end
+
+    reaper = start_supervised!({LeaseReaper, interval_ms: :timer.hours(1), delete_fun: delete_fun}, id: make_ref())
+
+    ExUnit.CaptureLog.capture_log(fn ->
+      assert {:error, :no_majority} = LeaseReaper.sweep(reaper)
+    end)
+
+    assert_receive {:telemetry, [:shatter, :lease, :expired], @count, %{ip: {10, 0, 0, 210}, mac: @mac}}
+  end
+
   # ── Cluster ────────────────────────────────────────────────────────────────
 
   test "the node monitor emits :node_up and :node_down and logs them" do
