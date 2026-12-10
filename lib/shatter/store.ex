@@ -392,31 +392,110 @@ defmodule Shatter.Store do
     end
   end
 
-  @doc """
-  Deletes, in one transaction, every lease that is reclaimable at `now`: its
-  `expires_at` is before `now`, or its state is `:expired`. Returns the deleted
-  leases.
+  # Records per transaction in delete_expired/1.
+  @sweep_batch 500
 
-  The condition is evaluated on the records read inside the transaction (under
-  a table write lock), and each record is removed with `delete_object/3`, so a
-  newer lease written to the same IP is never deleted. Concurrent callers (for
-  example the reapers on several nodes) serialize on the lock; whoever comes
-  second finds nothing left to delete.
+  @doc """
+  Deletes every lease that is reclaimable at `now`: its `expires_at` is before
+  `now`, or its state is `:expired`. Returns the deleted leases.
+
+  It takes no table lock. A dirty `select` with a match spec finds the
+  candidates in the local replica without copying the rest of the table, and
+  each candidate is then read again under its record write lock, in
+  transactions of up to 500 records, and deleted only if it is still
+  reclaimable: a lease renewed or re-offered since the select is kept.
+  Concurrent callers (for example the reapers on several nodes) may pick the
+  same candidates; whoever comes second finds them gone.
+
+  A full-table `select` under a table write lock, as this used to be, stalled
+  every allocation for as long as it took to copy the whole table into the
+  calling process, and on a node with 100,000s of leases that was hundreds of
+  milliseconds once a minute (issue #28).
+
+  `{:error, reason}` when a transaction aborts (e.g. `:no_majority`); batches
+  committed before it stay deleted.
   """
   @spec delete_expired(DateTime.t()) :: {:ok, [Lease.t()]} | {:error, term()}
   def delete_expired(%DateTime{} = now) do
-    txn(fn ->
-      :mnesia.select(:leases, [{{:leases, :_, :_, :_, :_, :_, :_, :_, :_}, [], [:"$_"]}], :write)
-      |> Enum.filter(&reclaimable?(&1, now))
-      |> Enum.map(fn record ->
-        :ok = :mnesia.delete_object(:leases, record, :write)
-        record_to_lease(record)
+    with {:ok, ips} <- expired_candidates(now) do
+      ips
+      |> Enum.chunk_every(@sweep_batch)
+      |> Enum.reduce_while({:ok, []}, fn batch, {:ok, acc} ->
+        case txn(fn -> Enum.flat_map(batch, &delete_if_reclaimable(&1, now)) end) do
+          {:ok, deleted} -> {:cont, {:ok, deleted ++ acc}}
+          error -> {:halt, error}
+        end
       end)
-    end)
+    end
+  end
+
+  # IPs of the records the match spec cannot rule out: state :expired,
+  # expires_at before now, or an expires_at it cannot compare (left to
+  # reclaimable?/2). A match spec tries its clauses in order and returns an
+  # object once, for the first clause that matches.
+  defp expired_candidates(now) do
+    head = {:leases, :"$3", :_, :"$1", :"$2", :_, :_, :_, :_}
+
+    spec = [
+      {head, [{:==, :"$2", :expired}], [:"$3"]},
+      {head, [ms_comparable_datetime(:"$1"), ms_expires(:<, :"$1", now)], [:"$3"]},
+      {head, [{:not, ms_comparable_datetime(:"$1")}], [:"$3"]}
+    ]
+
+    {:ok, :mnesia.dirty_select(:leases, spec)}
+  catch
+    :exit, {:aborted, reason} -> {:error, reason}
+  end
+
+  defp delete_if_reclaimable(ip, now) do
+    case :mnesia.read(:leases, ip, :write) do
+      [record] ->
+        if reclaimable?(record, now) do
+          :ok = :mnesia.delete({:leases, ip})
+          [record_to_lease(record)]
+        else
+          []
+        end
+
+      [] ->
+        []
+    end
   end
 
   defp reclaimable?({:leases, _ip, _mac, _expires_at, :expired, _, _, _, _}, _now), do: true
   defp reclaimable?({:leases, _ip, _mac, expires_at, _state, _, _, _, _}, now), do: DateTime.compare(expires_at, now) == :lt
+
+  # ── Match specs on expires_at ──────────────────────────────────────────────
+
+  # Match-spec guard: the value bound to `var` is a DateTime that ms_expires/3
+  # can compare: ISO calendar, in UTC. Every expires_at Shatter writes is one
+  # (DateTime.utc_now/0, DateTime.add/3); records that fail it are left to
+  # DateTime.compare/2.
+  @doc false
+  @spec ms_comparable_datetime(atom()) :: tuple()
+  def ms_comparable_datetime(var) do
+    {:andalso, {:is_map, var},
+     {:andalso, {:==, {:map_get, :calendar, var}, Calendar.ISO},
+      {:andalso, {:==, {:map_get, :utc_offset, var}, 0}, {:==, {:map_get, :std_offset, var}, 0}}}}
+  end
+
+  # Match-spec guard: the DateTime bound to `var` is after (:>) or before (:<)
+  # `now`, as DateTime.compare/2 would say. A match spec cannot call
+  # DateTime.compare/2, but for UTC ISO date-times (ms_comparable_datetime/1
+  # must hold too) the tuple {year, month, day, hour, minute, second,
+  # microsecond} orders the same way.
+  @doc false
+  @spec ms_expires(:> | :<, atom(), DateTime.t()) :: tuple()
+  def ms_expires(op, var, %DateTime{} = now) when op in [:>, :<] do
+    %DateTime{year: y, month: mo, day: d, hour: h, minute: mi, second: s, microsecond: {us, _}} =
+      now |> DateTime.to_unix(:microsecond) |> DateTime.from_unix!(:microsecond)
+
+    fields = for key <- [:year, :month, :day, :hour, :minute, :second], do: {:map_get, key, var}
+    microsecond = {:element, 1, {:map_get, :microsecond, var}}
+
+    # {{...}} builds a tuple in a match spec.
+    {op, {List.to_tuple(fields ++ [microsecond])}, {{y, mo, d, h, mi, s, us}}}
+  end
 
   # ── Pool API ───────────────────────────────────────────────────────────────
 

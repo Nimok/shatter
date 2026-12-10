@@ -66,6 +66,9 @@
 #   POOL_SIZE [65000] addresses (max 65279)
 #   LEASE_SECONDS [3600]   MEM [3g] (250k leases take ~0.3 GB)
 #   LOG_LEVEL [warning] (server Logger level)
+#   DISC_COPIES [0] 1 runs the server as a named node (as a release does), so
+#   its tables are disc_copies with a transaction log and dumps, instead of the
+#   RAM-only tables of an unnamed node
 #   RELAYS [5] (1..8)   RELAY_POOL_SIZE [65000] addresses per relay (max 65279)
 #   CEILING_RATES [2400 3200 4800 6400 9600 12800 16000 19200 21600] total new
 #   clients/s (a rate whose clients do not fit the pools is skipped)
@@ -105,6 +108,7 @@ POOL_SIZE="${POOL_SIZE:-65000}"
 LEASE_SECONDS="${LEASE_SECONDS:-3600}"
 MEM="${MEM:-3g}"
 LOG_LEVEL="${LOG_LEVEL:-warning}"
+DISC_COPIES="${DISC_COPIES:-0}"
 OUT="${OUT:-$E2E/load-results/$(date +%Y%m%d-%H%M%S)}"
 SCENARIOS="${*:-ramp storm renew}"
 
@@ -186,7 +190,7 @@ start_server() {
   filled=0
   $D rm -f "$SERVER" >/dev/null 2>&1
   $D run -d --name "$SERVER" --network "$net" --ip "$ip" --memory "$MEM" --memory-swap "$MEM" \
-    -e LOG_LEVEL="$LOG_LEVEL" \
+    -e LOG_LEVEL="$LOG_LEVEL" -e DISC_COPIES="$DISC_COPIES" -e SHATTER_CLUSTER_STRATEGY=none -e SHATTER_FORMATION_WINDOW_MS=0 \
     -v "$REPO":/src:ro -v shatter-e2e-deps:/work/deps -v shatter-e2e-build:/work/_build "$ELIXIR" bash -c '
       set -e
       tar -C /src --exclude=./_build --exclude=./deps --exclude=./.claude --exclude=./e2e/load-results -cf - . | tar -C /work -xf -
@@ -194,6 +198,7 @@ start_server() {
       cd /work
       mix local.hex --force >/dev/null && mix local.rebar --force >/dev/null
       mix deps.get >/dev/null && mix compile >/dev/null 2>&1
+      if [ "$DISC_COPIES" = 1 ]; then exec elixir --sname shatter -S mix run --no-halt e2e/load_sampler.exs; fi
       exec mix run --no-halt e2e/load_sampler.exs' >/dev/null || return 1
   for _ in $(seq 1 300); do
     $D exec "$SERVER" curl -sf -o /dev/null localhost:4000/status 2>/dev/null && break

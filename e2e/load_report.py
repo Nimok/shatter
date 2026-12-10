@@ -17,7 +17,13 @@ is weighted by answered packets and the maximum is the largest of all. Options:
                                 fewer than 90% of R*S DISCOVERs
   --clients N                   clients that should end up bound (fill)
   --timeline W                  latency per W-second window, from perfdhcp's
-                                `-x t` timestamps (fill)
+                                `-x t` timestamps (fill), with the server's
+                                peak memory, restarts and listener queue, the
+                                time spent in lease-reaper sweeps, in Mnesia
+                                log dumps and in rewriting whole tables to .DCD
+                                files (disc_copies only), the longest garbage
+                                collection over 50 ms and the number of Mnesia
+                                system events in each window
 
 Reads perfdhcp's final reports and the server's LOADSTAT lines (from
 e2e/load_sampler.exs) and prints the result rows. The last line is the verdict:
@@ -113,6 +119,10 @@ def peak(key, ss=None):
     return max((int(s[key]) for s in (samples if ss is None else ss) if key in s), default=0)
 
 
+def wsum(key, ss):
+    return sum(int(s[key]) for s in ss if key in s)
+
+
 def total(key):
     return sum(int(s[key]) for s in samples if key in s)
 
@@ -203,7 +213,7 @@ if "timeline" in opts:
         busy = [int(s["t"]) for s in samples if int(s.get("offered", 0)) > 0]
         t0 = (busy[0] - 1) if busy else None
         print(f"   {'window':>11} {'bound':>8}  {'DISCOVER→OFFER avg/max ms':>26}  {'REQUEST→ACK avg/max ms':>23}"
-              f"  {'srv mem MB':>10} {'restarts/s':>10} {'listener q':>10}")
+              f"  {'srv mem MB':>10} {'restarts/s':>10} {'listener q':>10} {'sweep ms':>8} {'dump ms':>7} {'dcd ms':>6} {'gc ms':>6} {'mnesia ev':>9}")
         bound_at = sorted(r for _, r in ra)
         k, j = 0, 0
         while k * width < end:
@@ -219,7 +229,10 @@ if "timeline" in opts:
 
             print(f"   {lo:>4.0f}-{hi:<4.0f}s {j:>8}  {am(dw):>26}  {am(rw):>23}"
                   f"  {peak('mem_mb', ss) if ss else '-':>10} {peak('restarts', ss) if ss else '-':>10}"
-                  f" {peak('listener_q', ss) if ss else '-':>10}")
+                  f" {peak('listener_q', ss) if ss else '-':>10}"
+                  f" {wsum('sweep_ms', ss) if ss else '-':>8} {wsum('dump_ms', ss) if ss else '-':>7}"
+                  f" {wsum('dcd_ms', ss) if ss else '-':>6} {peak('gc_ms', ss) if ss else '-':>6}"
+                  f" {wsum('mnesia_events', ss) if ss else '-':>9}")
             k += 1
     else:
         print("   no -x t timestamps in the perfdhcp output")
