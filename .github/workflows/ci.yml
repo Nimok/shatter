@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: mix test
+    runs-on: ubuntu-latest
+    env:
+      MIX_ENV: test
+    steps:
+      - uses: actions/checkout@v4
+
+      # Same versions as the elixir:1.19 image the e2e scripts use.
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "28"
+          elixir-version: "1.19"
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            deps
+            _build
+          key: mix-${{ runner.os }}-otp28-ex1.19-${{ hashFiles('mix.lock') }}
+          restore-keys: mix-${{ runner.os }}-otp28-ex1.19-
+
+      - run: mix deps.get
+      - run: mix compile --warnings-as-errors
+      # Includes the multi-node :peer tests (tag :cluster).
+      - run: mix test
+
+  e2e-dhcp:
+    name: e2e DHCP compliance
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: e2e/run.sh
+
+  e2e-cluster:
+    name: e2e cluster
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - run: e2e/cluster.sh
