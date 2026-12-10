@@ -329,8 +329,15 @@ defmodule Shatter.Store do
   succeed on a node in a minority partition; any write is refused.
   """
   @spec transaction((-> result)) :: {:ok, result} | {:error, :no_majority} | {:error, term()} when result: term()
-  def transaction(fun) do
-    case :mnesia.transaction(fun) do
+  def transaction(fun), do: fun |> :mnesia.transaction() |> transaction_result()
+
+  # Like transaction/1, but the transaction is never restarted: where Mnesia
+  # would restart it (a lock conflict it loses under wait-die, a node going
+  # down mid-commit), it returns {:error, :nomore} at once.
+  defp transaction_once(fun), do: fun |> :mnesia.transaction(0) |> transaction_result()
+
+  defp transaction_result(outcome) do
+    case outcome do
       {:atomic, result} ->
         {:ok, result}
 
@@ -393,40 +400,84 @@ defmodule Shatter.Store do
   end
 
   # Records per transaction in delete_expired/1.
-  @sweep_batch 500
+  @sweep_batch 100
 
   @doc """
   Deletes every lease that is reclaimable at `now`: its `expires_at` is before
   `now`, or its state is `:expired`. Returns the deleted leases.
 
   It takes no table lock. A dirty `select` with a match spec finds the
-  candidates in the local replica without copying the rest of the table, and
-  each candidate is then read again under its record write lock, in
-  transactions of up to 500 records, and deleted only if it is still
+  candidates in the local replica without copying the rest of the table. They
+  are then deleted in transactions of up to #{@sweep_batch} records, each read
+  again under its record write lock and deleted only if it is still
   reclaimable: a lease renewed or re-offered since the select is kept.
   Concurrent callers (for example the reapers on several nodes) may pick the
   same candidates; whoever comes second finds them gone.
+
+  The sweep gives way to allocations. Its transactions are never restarted: a
+  batch that loses a lock conflict to an allocation is retried once record by
+  record, and a record still contested is skipped and left to the next sweep
+  (an allocation reusing a lapsed record is about to overwrite it anyway).
+  Restarting instead let the sweep and the allocations that reuse lapsed
+  records restart each other over and over, with Mnesia's backoff growing on
+  every retry: under saturating load a large sweep took a minute and stalled
+  allocations for tens of seconds. Candidates are also checked with a dirty
+  read just before their batch, so records reused since the select are not
+  locked at all.
 
   A full-table `select` under a table write lock, as this used to be, stalled
   every allocation for as long as it took to copy the whole table into the
   calling process, and on a node with 100,000s of leases that was hundreds of
   milliseconds once a minute (issue #28).
 
-  `{:error, reason}` when a transaction aborts (e.g. `:no_majority`); batches
-  committed before it stay deleted.
+  `{:error, reason, deleted}` when a transaction aborts for any other reason
+  (e.g. `:no_majority`): `deleted` are the leases the batches committed before
+  it deleted, which stay deleted.
   """
-  @spec delete_expired(DateTime.t()) :: {:ok, [Lease.t()]} | {:error, term()}
+  @spec delete_expired(DateTime.t()) :: {:ok, [Lease.t()]} | {:error, term(), [Lease.t()]}
   def delete_expired(%DateTime{} = now) do
-    with {:ok, ips} <- expired_candidates(now) do
-      ips
-      |> Enum.chunk_every(@sweep_batch)
-      |> Enum.reduce_while({:ok, []}, fn batch, {:ok, acc} ->
-        case txn(fn -> Enum.flat_map(batch, &delete_if_reclaimable(&1, now)) end) do
-          {:ok, deleted} -> {:cont, {:ok, deleted ++ acc}}
-          error -> {:halt, error}
-        end
-      end)
+    case expired_candidates(now) do
+      {:ok, ips} ->
+        ips
+        |> Enum.chunk_every(@sweep_batch)
+        |> Enum.reduce_while({:ok, []}, fn batch, {:ok, acc} ->
+          case delete_batch(batch, now) do
+            {:ok, deleted} -> {:cont, {:ok, deleted ++ acc}}
+            {:error, reason, deleted} -> {:halt, {:error, reason, deleted ++ acc}}
+          end
+        end)
+
+      {:error, reason} ->
+        {:error, reason, []}
     end
+  end
+
+  defp delete_batch(ips, now), do: ips |> Enum.filter(&dirty_reclaimable?(&1, now)) |> delete_reclaimable(now)
+
+  @doc false
+  # The locked half of delete_expired/1, for one batch of candidate IPs (in
+  # tests, a stale list of candidates). Each record is read again under its
+  # write lock and deleted only if it is still reclaimable at `now`.
+  @spec delete_reclaimable([:inet.ip4_address()], DateTime.t()) :: {:ok, [Lease.t()]} | {:error, term(), [Lease.t()]}
+  def delete_reclaimable([], _now), do: {:ok, []}
+
+  def delete_reclaimable(ips, now) do
+    case transaction_once(fn -> Enum.flat_map(ips, &delete_if_reclaimable(&1, now)) end) do
+      {:ok, deleted} -> {:ok, deleted}
+      {:error, :nomore} -> delete_one_by_one(ips, now)
+      {:error, reason} -> {:error, reason, []}
+    end
+  end
+
+  # A batch that lost a conflict: each record on its own, a contested one skipped.
+  defp delete_one_by_one(ips, now) do
+    Enum.reduce_while(ips, {:ok, []}, fn ip, {:ok, acc} ->
+      case transaction_once(fn -> delete_if_reclaimable(ip, now) end) do
+        {:ok, deleted} -> {:cont, {:ok, deleted ++ acc}}
+        {:error, :nomore} -> {:cont, {:ok, acc}}
+        {:error, reason} -> {:halt, {:error, reason, acc}}
+      end
+    end)
   end
 
   # IPs of the records the match spec cannot rule out: state :expired,
@@ -445,6 +496,16 @@ defmodule Shatter.Store do
     {:ok, :mnesia.dirty_select(:leases, spec)}
   catch
     :exit, {:aborted, reason} -> {:error, reason}
+  end
+
+  # Only a hint, read without a lock: delete_if_reclaimable/2 decides.
+  defp dirty_reclaimable?(ip, now) do
+    case :mnesia.dirty_read(:leases, ip) do
+      [record] -> reclaimable?(record, now)
+      [] -> false
+    end
+  catch
+    :exit, _ -> true
   end
 
   defp delete_if_reclaimable(ip, now) do

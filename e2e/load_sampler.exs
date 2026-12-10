@@ -44,6 +44,7 @@ defmodule Shatter.LoadSampler do
     :ets.insert(table, {:fail_reasons, %{}})
     for c <- @event_counters, do: :ets.insert(table, {c, 0})
     :ets.insert(table, {:gc_ms, 0})
+    :ets.insert(table, {:expired_total, 0})
     :ets.insert(table, {:t, 0})
     spawn(fn -> watch(table) end)
 
@@ -61,14 +62,16 @@ defmodule Shatter.LoadSampler do
       table
     )
 
+    :telemetry.attach("load-sampler-expired", [:shatter, :lease, :expired], &__MODULE__.handle_event/4, table)
+
     loop(table, 0, totals())
   end
 
   # Collects the events behind sweep_ms/swept, dump_ms/dcd_ms, gc_ms and
   # mnesia_events, in a process of its own so the per-second loop's sleep does
-  # not delay them. Durations come from call/return_from trace timestamps.
+  # not delay them. Durations come from call/return_from trace timestamps,
+  # except a sweep's (below).
   @traced [
-    {{Shatter.LeaseReaper, :do_sweep, 1}, :local, :sweep},
     # A dump of Mnesia's transaction log into the tables' files (disc_copies
     # only), and within it the rewrite of a whole table to its .DCD file.
     {{:mnesia_dumper, :opt_dump_log, 1}, :global, :dump},
@@ -82,11 +85,32 @@ defmodule Shatter.LoadSampler do
 
     for {mfa, scope, _} <- @traced, do: :erlang.trace_pattern(mfa, [{:_, [], [{:return_trace}]}], [scope])
 
+    # A sweep runs from the reaper's call to do_sweep/1 to its call to
+    # schedule/1 right after (sweeps on the reaper's timer; nothing here calls
+    # LeaseReaper.sweep/2). Neither is traced with its return value, which
+    # would copy every deleted lease into this process; the leases a sweep
+    # deleted are counted from its [:shatter, :lease, :expired] events.
+    for f <- [:do_sweep, :schedule], do: :erlang.trace_pattern({Shatter.LeaseReaper, f, 1}, true, [:local])
+
     watch_loop(table, %{})
   end
 
   defp watch_loop(table, open) do
     receive do
+      {:trace_ts, pid, :call, {Shatter.LeaseReaper, :do_sweep, _}, ts} ->
+        watch_loop(table, Map.put(open, {pid, :sweep}, {ts, :ets.lookup_element(table, :expired_total, 2)}))
+
+      {:trace_ts, pid, :call, {Shatter.LeaseReaper, :schedule, _}, ts} ->
+        case Map.pop(open, {pid, :sweep}) do
+          {nil, open} ->
+            watch_loop(table, open)
+
+          {{start, expired_before}, open} ->
+            ms = :erlang.convert_time_unit(ts - start, :native, :millisecond)
+            sweep(table, ms, :ets.lookup_element(table, :expired_total, 2) - expired_before)
+            watch_loop(table, open)
+        end
+
       {:trace_ts, pid, :call, {m, f, args}, ts} ->
         watch_loop(table, Map.put(open, {pid, {m, f, length(args)}}, {ts, args}))
 
@@ -115,13 +139,7 @@ defmodule Shatter.LoadSampler do
     end
   end
 
-  defp traced(table, :sweep, ms, _args, result) do
-    n =
-      case result do
-        {:ok, deleted} -> length(deleted)
-        _ -> 0
-      end
-
+  defp sweep(table, ms, n) do
     :ets.update_counter(table, :sweep_ms, ms)
     :ets.update_counter(table, :swept, n)
     event(table, "sweep ms=#{ms} deleted=#{n} leases=#{leases()}")
@@ -158,6 +176,7 @@ defmodule Shatter.LoadSampler do
 
   def handle_event([:shatter, :lease, :offered], _, _, table), do: :ets.update_counter(table, :offered, 1)
   def handle_event([:shatter, :lease, :granted], _, _, table), do: :ets.update_counter(table, :granted, 1)
+  def handle_event([:shatter, :lease, :expired], _, _, table), do: :ets.update_counter(table, :expired_total, 1)
 
   def handle_event([:shatter, :lease, :allocation_failed], _, %{reason: reason}, table) do
     :ets.update_counter(table, :failed, 1)
@@ -179,6 +198,7 @@ defmodule Shatter.LoadSampler do
     events = for c <- @event_counters, do: {c, swap(table, c)}
     [{_, gc_ms}] = :ets.lookup(table, :gc_ms)
     :ets.insert(table, {:gc_ms, 0})
+    :ets.insert(table, {:expired_total, 0})
 
     IO.puts(
       "LOADSTAT t=#{t + 1} " <>

@@ -189,22 +189,74 @@ defmodule Shatter.StoreTest do
       :ok = Store.insert_lease(lapsed)
       :ok = Store.insert_lease(active)
 
-      parent = self()
-
-      holder =
-        spawn(fn ->
-          :mnesia.transaction(fn ->
-            :mnesia.read(:leases, active.ip, :write)
-            send(parent, :locked)
-            receive do: (:release -> :ok)
-          end)
-        end)
-
-      assert_receive :locked
+      hold_write_lock(active.ip)
       task = Task.async(fn -> Store.delete_expired(now) end)
       assert {:ok, [^lapsed]} = Task.await(task, 1_000)
-      send(holder, :release)
     end
+
+    test "gives way to a transaction holding a candidate: skips it at once, and its renewal stands" do
+      now = DateTime.utc_now()
+      lapsed = %{@lease | ip: {192, 168, 1, 1}, state: :bound, expires_at: DateTime.add(now, -1, :second)}
+      other = %{lapsed | ip: {192, 168, 1, 2}}
+      renewed = %{lapsed | expires_at: DateTime.add(now, 3600, :second)}
+      :ok = Store.insert_lease(lapsed)
+      :ok = Store.insert_lease(other)
+
+      # An allocation renewing the lapsed lease, still uncommitted when the sweep starts.
+      holder = hold_write_lock(lapsed.ip, fn -> :ok = :mnesia.write(lease_record(renewed)) end)
+
+      # Mnesia would restart the sweep (it is the younger transaction) until the
+      # holder commits; it returns at once instead.
+      task = Task.async(fn -> Store.delete_expired(now) end)
+      assert {:ok, [^other]} = Task.await(task, 1_000)
+
+      release(holder)
+      assert {:ok, ^renewed} = Store.get_lease_by_ip(lapsed.ip)
+    end
+
+    test "keeps a lease renewed between the select and the locked re-read" do
+      now = DateTime.utc_now()
+      lapsed = %{@lease | ip: {192, 168, 1, 1}, state: :bound, expires_at: DateTime.add(now, -1, :second)}
+      renewed = %{lapsed | ip: {192, 168, 1, 2}, expires_at: DateTime.add(now, 3600, :second)}
+      :ok = Store.insert_lease(lapsed)
+      :ok = Store.insert_lease(renewed)
+
+      # Both IPs were candidates at the select; one has been renewed since.
+      assert {:ok, [^lapsed]} = Store.delete_reclaimable([lapsed.ip, renewed.ip], now)
+      assert {:ok, [^renewed]} = Store.list_leases()
+    end
+  end
+
+  # Starts a transaction that write-locks `ip`, runs `fun` in it and waits for
+  # release/1. It is released (killed) when the test exits, even on failure, so
+  # a failing test does not leave the lock to hang the tests after it.
+  defp hold_write_lock(ip, fun \\ fn -> :ok end) do
+    parent = self()
+
+    holder =
+      spawn(fn ->
+        :mnesia.transaction(fn ->
+          :mnesia.read(:leases, ip, :write)
+          fun.()
+          send(parent, {:locked, self()})
+          receive do: (:release -> :ok)
+        end)
+
+        send(parent, {:released, self()})
+      end)
+
+    on_exit(fn -> Process.exit(holder, :kill) end)
+    assert_receive {:locked, ^holder}
+    holder
+  end
+
+  defp release(holder) do
+    send(holder, :release)
+    assert_receive {:released, ^holder}
+  end
+
+  defp lease_record(%Lease{} = l) do
+    {:leases, l.ip, l.mac, l.expires_at, l.state, l.hostname, l.client_id, l.requested_options, l.granted_by_node}
   end
 
   defp in_offset(%DateTime{} = utc, offset) do
