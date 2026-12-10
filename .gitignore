@@ -28,3 +28,6 @@ shatter-*.tar
 
 # Git worktrees created by Claude Code agents.
 /.claude/worktrees/
+
+# Output of e2e/load.sh.
+/e2e/load-results/

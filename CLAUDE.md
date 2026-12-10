@@ -4,6 +4,8 @@ After changing anything on the DHCP path (`lib/shatter/dhcp`, `lib/shatter/netwo
 
 After changing clustering or Mnesia handling (`Store`, `lib/shatter/cluster`, `Allocator`, `config/runtime.exs`, `rel/`), also run `e2e/cluster.sh` (~4-5 min; three nodes, partition, heal, restart; see README "Cluster tests"). `mix test` includes multi-node `:peer` tests (tag `:cluster`).
 
+For changes meant to affect DHCP throughput or latency, compare `e2e/load.sh` before and after (see README "Load tests"). It is a measurement, not a regression gate.
+
 ## Agent skills
 
 ### Issue tracker
