@@ -90,7 +90,9 @@ defmodule Shatter.API.Router do
       cluster_nodes: Enum.map(Node.list(), &Atom.to_string/1),
       lease_count: status.lease_count,
       pool_count: status.pool_count,
-      mnesia_status: Atom.to_string(status.mnesia_status)
+      mnesia_status: Atom.to_string(status.mnesia_status),
+      leases_by_node: leases_by_node_json(status.leases_by_node),
+      pools: pools_json(status.pools)
     })
   end
 
@@ -141,6 +143,16 @@ defmodule Shatter.API.Router do
     Logger.warning("API storage error: #{inspect(reason)}")
     error(conn, 503, "storage unavailable")
   end
+
+  defp leases_by_node_json(nil), do: nil
+  defp leases_by_node_json(by_node), do: Map.new(by_node, fn {node, count} -> {node_name(node), count} end)
+
+  # A lease written without `granted_by_node` (none of Shatter's own writes).
+  defp node_name(nil), do: "unknown"
+  defp node_name(node), do: Atom.to_string(node)
+
+  defp pools_json(nil), do: nil
+  defp pools_json(pools), do: pools |> Enum.map(&%{&1 | id: JSON.id(&1.id)}) |> Enum.sort_by(& &1.id)
 
   defp error(conn, status, message), do: json(conn, status, %{error: message})
 
