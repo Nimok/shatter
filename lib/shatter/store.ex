@@ -13,9 +13,35 @@ defmodule Shatter.Store do
 
   @tables [:leases, :pools]
 
-  @lease_attrs [:ip, :mac, :expires_at, :state, :hostname, :client_id, :requested_options, :granted_by_node]
-  @pool_attrs [:id, :range_start, :range_end, :subnet_mask, :gateway, :dns_servers, :lease_duration_seconds, :local]
-  @old_pool_attrs [:id, :range_start, :range_end, :subnet_mask, :gateway, :dns_servers, :lease_duration_seconds]
+  @lease_attrs [
+    :ip,
+    :mac,
+    :expires_at,
+    :state,
+    :hostname,
+    :client_id,
+    :requested_options,
+    :granted_by_node
+  ]
+  @pool_attrs [
+    :id,
+    :range_start,
+    :range_end,
+    :subnet_mask,
+    :gateway,
+    :dns_servers,
+    :lease_duration_seconds,
+    :local
+  ]
+  @old_pool_attrs [
+    :id,
+    :range_start,
+    :range_end,
+    :subnet_mask,
+    :gateway,
+    :dns_servers,
+    :lease_duration_seconds
+  ]
 
   @default_formation_window_ms 5_000
   @default_force_load_after_ms 30_000
@@ -44,11 +70,23 @@ defmodule Shatter.Store do
   @spec local_state() :: Shatter.Cluster.Formation.peer_state() | :not_shatter
   def local_state do
     cond do
-      Process.whereis(__MODULE__) == nil -> :not_shatter
-      safe(fn -> :mnesia.system_info(:is_running) end, :no) != :yes -> :loading
-      not has_tables?() -> :fresh
-      Enum.all?(@tables, &(safe(fn -> :mnesia.table_info(&1, :where_to_read) end, :nowhere) == node())) -> :ready
-      true -> :loading
+      Process.whereis(__MODULE__) == nil ->
+        :not_shatter
+
+      safe(fn -> :mnesia.system_info(:is_running) end, :no) != :yes ->
+        :loading
+
+      not has_tables?() ->
+        :fresh
+
+      Enum.all?(
+        @tables,
+        &(safe(fn -> :mnesia.table_info(&1, :where_to_read) end, :nowhere) == node())
+      ) ->
+        :ready
+
+      true ->
+        :loading
     end
   end
 
@@ -124,7 +162,10 @@ defmodule Shatter.Store do
             log_ready()
 
           {:error, reason} ->
-            Logger.warning("Mnesia: joining #{inspect(peers)} failed, retrying: #{inspect(reason)}")
+            Logger.warning(
+              "Mnesia: joining #{inspect(peers)} failed, retrying: #{inspect(reason)}"
+            )
+
             wait_for_node_event(1_000)
             formation_loop(table_type, deadline, config)
         end
@@ -132,8 +173,20 @@ defmodule Shatter.Store do
       :create ->
         Logger.info("Mnesia: no Shatter peer has the tables; creating them on this node")
         :ok = ensure_schema_copy(table_type) |> ok!("disc schema")
-        create_table(:leases, [{:attributes, @lease_attrs}, {:index, [:mac]}, {table_type, [node()]}, {:majority, true}])
-        create_table(:pools, [{:attributes, @pool_attrs}, {table_type, [node()]}, {:majority, true}])
+
+        create_table(:leases, [
+          {:attributes, @lease_attrs},
+          {:index, [:mac]},
+          {table_type, [node()]},
+          {:majority, true}
+        ])
+
+        create_table(:pools, [
+          {:attributes, @pool_attrs},
+          {table_type, [node()]},
+          {:majority, true}
+        ])
+
         await_tables(config)
         log_ready()
 
@@ -144,7 +197,9 @@ defmodule Shatter.Store do
   end
 
   defp log_ready do
-    Logger.info("Mnesia: tables ready, replicas on #{inspect(Enum.sort(:mnesia.table_info(:leases, :all_nodes)))}")
+    Logger.info(
+      "Mnesia: tables ready, replicas on #{inspect(Enum.sort(:mnesia.table_info(:leases, :all_nodes)))}"
+    )
   end
 
   # A fresh node joins: connect Mnesia to the cluster (which merges this node's
@@ -188,7 +243,9 @@ defmodule Shatter.Store do
   end
 
   defp ok!(:ok, _what), do: :ok
-  defp ok!({:error, reason}, what), do: raise("Mnesia: could not set up the #{what}: #{inspect(reason)}")
+
+  defp ok!({:error, reason}, what),
+    do: raise("Mnesia: could not set up the #{what}: #{inspect(reason)}")
 
   @doc """
   Waits until both Shatter tables are loaded on this node. Mnesia loads a
@@ -212,7 +269,10 @@ defmodule Shatter.Store do
 
       {:timeout, missing} ->
         if System.monotonic_time(:millisecond) >= force_at do
-          Logger.warning("Mnesia: no peer loaded #{inspect(missing)} within #{force_after} ms; loading this node's copy")
+          Logger.warning(
+            "Mnesia: no peer loaded #{inspect(missing)} within #{force_after} ms; loading this node's copy"
+          )
+
           Enum.each(missing, &:mnesia.force_load_table/1)
         else
           Logger.info("Mnesia: waiting for a peer to load #{inspect(missing)}")
@@ -233,8 +293,13 @@ defmodule Shatter.Store do
   defp ensure_majority do
     for table <- @tables, safe(fn -> :mnesia.table_info(table, :majority) end, true) != true do
       case :mnesia.change_table_majority(table, true) do
-        {:atomic, :ok} -> Logger.info("Mnesia: majority enabled on #{inspect(table)}")
-        {:aborted, reason} -> Logger.warning("Mnesia: could not enable majority on #{inspect(table)} yet: #{inspect(reason)}")
+        {:atomic, :ok} ->
+          Logger.info("Mnesia: majority enabled on #{inspect(table)}")
+
+        {:aborted, reason} ->
+          Logger.warning(
+            "Mnesia: could not enable majority on #{inspect(table)} yet: #{inspect(reason)}"
+          )
       end
     end
 
@@ -247,7 +312,10 @@ defmodule Shatter.Store do
   end
 
   defp peer_states do
-    for peer <- Node.list(), state = remote_state(peer), state in [:ready, :loading, :fresh], do: {peer, state}
+    for peer <- Node.list(),
+        state = remote_state(peer),
+        state in [:ready, :loading, :fresh],
+        do: {peer, state}
   end
 
   defp remote_state(peer) do
@@ -289,9 +357,14 @@ defmodule Shatter.Store do
 
   defp create_table(name, opts) do
     case :mnesia.create_table(name, opts) do
-      {:atomic, :ok} -> :ok
-      {:aborted, {:already_exists, ^name}} -> migrate_table(name, opts)
-      {:aborted, reason} -> raise "failed to create Mnesia table #{inspect(name)}: #{inspect(reason)}"
+      {:atomic, :ok} ->
+        :ok
+
+      {:aborted, {:already_exists, ^name}} ->
+        migrate_table(name, opts)
+
+      {:aborted, reason} ->
+        raise "failed to create Mnesia table #{inspect(name)}: #{inspect(reason)}"
     end
   end
 
@@ -300,7 +373,9 @@ defmodule Shatter.Store do
       @old_pool_attrs ->
         case :mnesia.transform_table(
                :pools,
-               fn {_, id, rs, re, sm, gw, dns, dur} -> {:pools, id, rs, re, sm, gw, dns, dur, true} end,
+               fn {_, id, rs, re, sm, gw, dns, dur} ->
+                 {:pools, id, rs, re, sm, gw, dns, dur, true}
+               end,
                @pool_attrs
              ) do
           {:atomic, :ok} -> :ok
@@ -328,14 +403,18 @@ defmodule Shatter.Store do
   Mnesia checks majority when a transaction takes a write lock, so reads still
   succeed on a node in a minority partition; any write is refused.
   """
-  @spec transaction((-> result)) :: {:ok, result} | {:error, :no_majority} | {:error, term()} when result: term()
+  @spec transaction((-> result)) :: {:ok, result} | {:error, :no_majority} | {:error, term()}
+        when result: term()
   def transaction(fun) do
     case :mnesia.transaction(fun) do
       {:atomic, result} ->
         {:ok, result}
 
       {:aborted, {:no_majority, table}} ->
-        Logger.warning("Mnesia: quorum lost, no majority for table #{inspect(table)}; transaction aborted")
+        Logger.warning(
+          "Mnesia: quorum lost, no majority for table #{inspect(table)}; transaction aborted"
+        )
+
         Shatter.Telemetry.quorum_lost()
         {:error, :no_majority}
 
@@ -354,7 +433,8 @@ defmodule Shatter.Store do
     end
   end
 
-  @spec get_lease_by_ip(:inet.ip4_address()) :: {:ok, Lease.t()} | {:error, :not_found} | {:error, term()}
+  @spec get_lease_by_ip(:inet.ip4_address()) ::
+          {:ok, Lease.t()} | {:error, :not_found} | {:error, term()}
   def get_lease_by_ip(ip) do
     case txn(fn -> :mnesia.read(:leases, ip) end) do
       {:ok, [record]} -> {:ok, record_to_lease(record)}
@@ -385,10 +465,17 @@ defmodule Shatter.Store do
   @spec get_lease_by_mac(binary()) :: {:ok, Lease.t()} | {:error, :not_found} | {:error, term()}
   def get_lease_by_mac(mac) do
     case txn(fn -> :mnesia.index_read(:leases, mac, :mac) end) do
-      {:ok, []} -> {:error, :not_found}
-      {:ok, [record]} -> {:ok, record_to_lease(record)}
-      {:ok, records} -> {:ok, records |> Enum.map(&record_to_lease/1) |> Enum.max_by(& &1.expires_at, DateTime)}
-      err -> err
+      {:ok, []} ->
+        {:error, :not_found}
+
+      {:ok, [record]} ->
+        {:ok, record_to_lease(record)}
+
+      {:ok, records} ->
+        {:ok, records |> Enum.map(&record_to_lease/1) |> Enum.max_by(& &1.expires_at, DateTime)}
+
+      err ->
+        err
     end
   end
 
@@ -416,7 +503,9 @@ defmodule Shatter.Store do
   end
 
   defp reclaimable?({:leases, _ip, _mac, _expires_at, :expired, _, _, _, _}, _now), do: true
-  defp reclaimable?({:leases, _ip, _mac, expires_at, _state, _, _, _, _}, now), do: DateTime.compare(expires_at, now) == :lt
+
+  defp reclaimable?({:leases, _ip, _mac, expires_at, _state, _, _, _, _}, now),
+    do: DateTime.compare(expires_at, now) == :lt
 
   # ── Pool API ───────────────────────────────────────────────────────────────
 
@@ -437,7 +526,9 @@ defmodule Shatter.Store do
   @spec insert_new_pool(Pool.t()) :: :ok | {:error, {:conflict, String.t()}} | {:error, term()}
   def insert_new_pool(%Pool{} = pool) do
     transaction(fn ->
-      existing = :mnesia.match_object({:pools, :_, :_, :_, :_, :_, :_, :_, :_}) |> Enum.map(&record_to_pool/1)
+      existing =
+        :mnesia.match_object({:pools, :_, :_, :_, :_, :_, :_, :_, :_})
+        |> Enum.map(&record_to_pool/1)
 
       case pool_conflict(existing, pool) do
         nil -> :mnesia.write(pool_to_record(pool))
@@ -462,7 +553,8 @@ defmodule Shatter.Store do
   end
 
   defp ranges_overlap?(%Pool{} = a, %Pool{} = b) do
-    ip_to_int(a.range_start) <= ip_to_int(b.range_end) and ip_to_int(b.range_start) <= ip_to_int(a.range_end)
+    ip_to_int(a.range_start) <= ip_to_int(b.range_end) and
+      ip_to_int(b.range_start) <= ip_to_int(a.range_end)
   end
 
   @spec get_pool(term()) :: {:ok, Pool.t()} | {:error, :not_found} | {:error, term()}
@@ -572,7 +664,11 @@ defmodule Shatter.Store do
             do: :no_majority,
             else: status
 
-        %{mnesia_status: status, lease_count: ok_or_nil(lease_count), pool_count: ok_or_nil(pool_count)}
+        %{
+          mnesia_status: status,
+          lease_count: ok_or_nil(lease_count),
+          pool_count: ok_or_nil(pool_count)
+        }
     end
   end
 
@@ -663,23 +759,61 @@ defmodule Shatter.Store do
   defp txn(fun), do: transaction(fun)
 
   defp lease_to_record(%Lease{} = l) do
-    {:leases, l.ip, l.mac, l.expires_at, l.state, l.hostname, l.client_id, l.requested_options, l.granted_by_node}
+    {:leases, l.ip, l.mac, l.expires_at, l.state, l.hostname, l.client_id, l.requested_options,
+     l.granted_by_node}
   end
 
-  defp record_to_lease({:leases, ip, mac, expires_at, state, hostname, client_id, requested_options, granted_by_node}) do
-    %Lease{ip: ip, mac: mac, expires_at: expires_at, state: state, hostname: hostname, client_id: client_id, requested_options: requested_options, granted_by_node: granted_by_node}
+  defp record_to_lease(
+         {:leases, ip, mac, expires_at, state, hostname, client_id, requested_options,
+          granted_by_node}
+       ) do
+    %Lease{
+      ip: ip,
+      mac: mac,
+      expires_at: expires_at,
+      state: state,
+      hostname: hostname,
+      client_id: client_id,
+      requested_options: requested_options,
+      granted_by_node: granted_by_node
+    }
   end
 
   defp pool_to_record(%Pool{} = p) do
-    {:pools, p.id, p.range_start, p.range_end, p.subnet_mask, p.gateway, p.dns_servers, p.lease_duration_seconds, p.local}
+    {:pools, p.id, p.range_start, p.range_end, p.subnet_mask, p.gateway, p.dns_servers,
+     p.lease_duration_seconds, p.local}
   end
 
-  defp record_to_pool({:pools, id, range_start, range_end, subnet_mask, gateway, dns_servers, lease_duration_seconds, local}) do
-    %Pool{id: id, range_start: range_start, range_end: range_end, subnet_mask: subnet_mask, gateway: gateway, dns_servers: dns_servers, lease_duration_seconds: lease_duration_seconds, local: local}
+  defp record_to_pool(
+         {:pools, id, range_start, range_end, subnet_mask, gateway, dns_servers,
+          lease_duration_seconds, local}
+       ) do
+    %Pool{
+      id: id,
+      range_start: range_start,
+      range_end: range_end,
+      subnet_mask: subnet_mask,
+      gateway: gateway,
+      dns_servers: dns_servers,
+      lease_duration_seconds: lease_duration_seconds,
+      local: local
+    }
   end
 
-  defp record_to_pool({:pools, id, range_start, range_end, subnet_mask, gateway, dns_servers, lease_duration_seconds}) do
-    %Pool{id: id, range_start: range_start, range_end: range_end, subnet_mask: subnet_mask, gateway: gateway, dns_servers: dns_servers, lease_duration_seconds: lease_duration_seconds, local: false}
+  defp record_to_pool(
+         {:pools, id, range_start, range_end, subnet_mask, gateway, dns_servers,
+          lease_duration_seconds}
+       ) do
+    %Pool{
+      id: id,
+      range_start: range_start,
+      range_end: range_end,
+      subnet_mask: subnet_mask,
+      gateway: gateway,
+      dns_servers: dns_servers,
+      lease_duration_seconds: lease_duration_seconds,
+      local: false
+    }
   end
 
   defp same_subnet?(%Pool{range_start: start, subnet_mask: mask}, ip) do

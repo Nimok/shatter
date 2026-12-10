@@ -41,7 +41,9 @@ defmodule Shatter.TelemetryTest do
       :telemetry.attach_many(
         handler_id,
         Shatter.Telemetry.events(),
-        fn event, measurements, metadata, _ -> send(test_pid, {:telemetry, event, measurements, metadata}) end,
+        fn event, measurements, metadata, _ ->
+          send(test_pid, {:telemetry, event, measurements, metadata})
+        end,
         nil
       )
 
@@ -55,16 +57,24 @@ defmodule Shatter.TelemetryTest do
     node = node()
 
     assert {:ok, %Lease{ip: @ip, state: :offered}} = Allocator.allocate(@mac, @pool)
-    assert_receive {:telemetry, [:shatter, :lease, :offered], @count, %{ip: @ip, mac: @mac, node: ^node} = meta}
+
+    assert_receive {:telemetry, [:shatter, :lease, :offered], @count,
+                    %{ip: @ip, mac: @mac, node: ^node} = meta}
+
     assert map_size(meta) == 3
     refute_received {:telemetry, [:shatter, :lease, :granted], _, %{mac: @mac}}
 
     assert {:ok, %Lease{ip: @ip, state: :bound}} = Allocator.bind(@mac, @ip, @pool)
-    assert_receive {:telemetry, [:shatter, :lease, :granted], @count, %{ip: @ip, mac: @mac, node: ^node} = meta}
+
+    assert_receive {:telemetry, [:shatter, :lease, :granted], @count,
+                    %{ip: @ip, mac: @mac, node: ^node} = meta}
+
     assert map_size(meta) == 3
 
     assert {:ok, %Lease{ip: @ip, state: :bound}} = Allocator.renew(@mac, @ip, @pool)
-    assert_receive {:telemetry, [:shatter, :lease, :granted], @count, %{ip: @ip, mac: @mac, node: ^node}}
+
+    assert_receive {:telemetry, [:shatter, :lease, :granted], @count,
+                    %{ip: @ip, mac: @mac, node: ^node}}
   end
 
   test "an exhausted pool emits :allocation_failed with the MAC and reason" do
@@ -80,7 +90,10 @@ defmodule Shatter.TelemetryTest do
     assert {:ok, _} = Allocator.allocate(@mac, @pool)
 
     assert {:error, :taken} = Allocator.bind(@other_mac, @ip, @pool)
-    assert_receive {:telemetry, [:shatter, :lease, :allocation_failed], @count, %{mac: @other_mac, reason: :taken}}
+
+    assert_receive {:telemetry, [:shatter, :lease, :allocation_failed], @count,
+                    %{mac: @other_mac, reason: :taken}}
+
     refute_received {:telemetry, [:shatter, :lease, :granted], _, %{mac: @other_mac}}
   end
 
@@ -105,7 +118,15 @@ defmodule Shatter.TelemetryTest do
     past = DateTime.add(DateTime.utc_now(), -10, :second)
     future = DateTime.add(DateTime.utc_now(), 3600, :second)
     :ok = Store.insert_lease(%Lease{ip: expired_ip, mac: @mac, expires_at: past, state: :bound})
-    :ok = Store.insert_lease(%Lease{ip: released_ip, mac: @other_mac, expires_at: future, state: :expired})
+
+    :ok =
+      Store.insert_lease(%Lease{
+        ip: released_ip,
+        mac: @other_mac,
+        expires_at: future,
+        state: :expired
+      })
+
     :ok = Store.insert_lease(%Lease{ip: live_ip, mac: @mac, expires_at: future, state: :bound})
 
     reaper = start_supervised!({LeaseReaper, interval_ms: :timer.hours(1)}, id: make_ref())
@@ -114,7 +135,10 @@ defmodule Shatter.TelemetryTest do
 
     assert_receive {:telemetry, [:shatter, :lease, :expired], @count, meta}
     assert_receive {:telemetry, [:shatter, :lease, :expired], @count, other_meta}
-    assert Enum.sort([meta, other_meta]) == Enum.sort([%{ip: expired_ip, mac: @mac}, %{ip: released_ip, mac: @other_mac}])
+
+    assert Enum.sort([meta, other_meta]) ==
+             Enum.sort([%{ip: expired_ip, mac: @mac}, %{ip: released_ip, mac: @other_mac}])
+
     refute_received {:telemetry, [:shatter, :lease, :expired], _, %{ip: ^live_ip}}
   end
 
@@ -131,7 +155,10 @@ defmodule Shatter.TelemetryTest do
         assert meta == %{node: peer}
 
         send(monitor, {:nodedown, peer})
-        assert_receive {:telemetry, [:shatter, :cluster, :node_down], @count, %{node: ^peer} = meta}
+
+        assert_receive {:telemetry, [:shatter, :cluster, :node_down], @count,
+                        %{node: ^peer} = meta}
+
         assert meta == %{node: peer}
       end)
 
@@ -144,7 +171,8 @@ defmodule Shatter.TelemetryTest do
   test "a transaction aborted with no_majority returns :no_majority, emits :quorum_lost and logs a warning" do
     log =
       capture_log(fn ->
-        assert {:error, :no_majority} = Store.transaction(fn -> :mnesia.abort({:no_majority, :leases}) end)
+        assert {:error, :no_majority} =
+                 Store.transaction(fn -> :mnesia.abort({:no_majority, :leases}) end)
       end)
 
     assert_receive {:telemetry, [:shatter, :partition, :quorum_lost], @count, meta}
@@ -167,7 +195,9 @@ defmodule Shatter.TelemetryTest do
       reg = :"telemetry_handler_reg_#{n}"
       start_supervised!({Registry, keys: :unique, name: reg})
       start_supervised!({HandlerSupervisor, [name: sup]})
-      listener = start_supervised!({Listener, port: 0, handler_supervisor: sup, handler_registry: reg})
+
+      listener =
+        start_supervised!({Listener, port: 0, handler_supervisor: sup, handler_registry: reg})
 
       {:ok, client} = :gen_udp.open(0, [:binary, active: true])
       on_exit(fn -> :gen_udp.close(client) end)
@@ -175,12 +205,15 @@ defmodule Shatter.TelemetryTest do
       {:ok, port: Listener.port(listener), client: client}
     end
 
-    test "DISCOVER/REQUEST emits :offered then :granted, and :allocation_failed for a second MAC", ctx do
+    test "DISCOVER/REQUEST emits :offered then :granted, and :allocation_failed for a second MAC",
+         ctx do
       node = node()
 
       xid = send_msg(ctx, 1, @mac)
       assert %{yiaddr: @ip} = recv(ctx)
-      assert_receive {:telemetry, [:shatter, :lease, :offered], @count, %{ip: @ip, mac: @mac, node: ^node}}
+
+      assert_receive {:telemetry, [:shatter, :lease, :offered], @count,
+                      %{ip: @ip, mac: @mac, node: ^node}}
 
       send_msg(ctx, 3, @mac, xid, [{50, @ip}])
       assert %{yiaddr: @ip, options: options} = recv(ctx)
@@ -215,12 +248,20 @@ defmodule Shatter.TelemetryTest do
   defp send_msg(ctx, type, mac, xid \\ :rand.uniform(0xFFFFFFFF), options \\ []) do
     pkt =
       Packet.serialize(%{
-        op: 1, htype: 1, hlen: 6, hops: 0,
-        xid: xid, secs: 0, flags: 0,
-        ciaddr: {0, 0, 0, 0}, yiaddr: {0, 0, 0, 0},
-        siaddr: {0, 0, 0, 0}, giaddr: {0, 0, 0, 0},
+        op: 1,
+        htype: 1,
+        hlen: 6,
+        hops: 0,
+        xid: xid,
+        secs: 0,
+        flags: 0,
+        ciaddr: {0, 0, 0, 0},
+        yiaddr: {0, 0, 0, 0},
+        siaddr: {0, 0, 0, 0},
+        giaddr: {0, 0, 0, 0},
         chaddr: mac <> :binary.copy(<<0>>, 10),
-        sname: "", file: "",
+        sname: "",
+        file: "",
         options: [{53, type} | options]
       })
 

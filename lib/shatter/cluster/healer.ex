@@ -58,17 +58,26 @@ defmodule Shatter.Cluster.Healer do
   """
   @spec info() :: Recovery.info()
   def info do
-    %{node: node(), status: Store.mnesia_status(), lost_majority_at: :persistent_term.get(@lost_key, nil)}
+    %{
+      node: node(),
+      status: Store.mnesia_status(),
+      lost_majority_at: :persistent_term.get(@lost_key, nil)
+    }
   end
 
   @impl true
   def init(opts) do
     if Node.alive?() do
-      configured = Application.get_env(:shatter, __MODULE__, []) |> Keyword.get(:interval_ms, @default_interval_ms)
+      configured =
+        Application.get_env(:shatter, __MODULE__, [])
+        |> Keyword.get(:interval_ms, @default_interval_ms)
+
       warn_unless_overlapping_partitions_disabled()
       subscribe()
       send(self(), :tick)
-      {:ok, %{interval_ms: Keyword.get(opts, :interval_ms, configured), status: Store.mnesia_status()}}
+
+      {:ok,
+       %{interval_ms: Keyword.get(opts, :interval_ms, configured), status: Store.mnesia_status()}}
     else
       :ignore
     end
@@ -76,11 +85,15 @@ defmodule Shatter.Cluster.Healer do
 
   @impl true
   def handle_info({:mnesia_system_event, {:inconsistent_database, context, peer}}, state) do
-    Logger.warning("Mnesia: inconsistent database with #{peer} (#{context}): a partition healed", peer: peer)
+    Logger.warning("Mnesia: inconsistent database with #{peer} (#{context}): a partition healed",
+      peer: peer
+    )
+
     {:noreply, state |> track() |> evaluate([peer])}
   end
 
-  def handle_info({:mnesia_system_event, {:mnesia_down, _node}}, state), do: {:noreply, track(state)}
+  def handle_info({:mnesia_system_event, {:mnesia_down, _node}}, state),
+    do: {:noreply, track(state)}
 
   def handle_info(:tick, state) do
     state = state |> track() |> evaluate(unmerged_peers())
@@ -98,7 +111,10 @@ defmodule Shatter.Cluster.Healer do
     case {state.status, status} do
       {:running, :no_majority} ->
         :persistent_term.put(@lost_key, System.os_time(:millisecond))
-        Logger.warning("Cluster: this node lost its majority; it will not allocate until it is back with a majority")
+
+        Logger.warning(
+          "Cluster: this node lost its majority; it will not allocate until it is back with a majority"
+        )
 
       {:no_majority, :running} ->
         Logger.info("Cluster: majority regained")
@@ -149,7 +165,9 @@ defmodule Shatter.Cluster.Healer do
         nodes -> Enum.sort(nodes)
       end
 
-    Logger.warning("Cluster: this node was on the minority side of a partition; reloading the tables from #{inspect(masters)}")
+    Logger.warning(
+      "Cluster: this node was on the minority side of a partition; reloading the tables from #{inspect(masters)}"
+    )
 
     try do
       :ok = :mnesia.set_master_nodes(masters)
@@ -157,10 +175,15 @@ defmodule Shatter.Cluster.Healer do
       :ok = :mnesia.start()
       Store.await_tables()
       Telemetry.partition_healed(masters)
-      Logger.info("Cluster: tables reloaded from #{inspect(masters)}; Mnesia status #{Store.mnesia_status()}")
+
+      Logger.info(
+        "Cluster: tables reloaded from #{inspect(masters)}; Mnesia status #{Store.mnesia_status()}"
+      )
     catch
       kind, reason ->
-        Logger.error("Cluster: reloading the tables failed, will retry: #{Exception.format(kind, reason, __STACKTRACE__)}")
+        Logger.error(
+          "Cluster: reloading the tables failed, will retry: #{Exception.format(kind, reason, __STACKTRACE__)}"
+        )
     after
       # Whatever happened, leave Mnesia running and loading normally again.
       :mnesia.start()
@@ -174,8 +197,11 @@ defmodule Shatter.Cluster.Healer do
 
   defp subscribe do
     case :mnesia.subscribe(:system) do
-      {:ok, _node} -> :ok
-      {:error, reason} -> Logger.warning("Cluster: could not subscribe to Mnesia system events: #{inspect(reason)}")
+      {:ok, _node} ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning("Cluster: could not subscribe to Mnesia system events: #{inspect(reason)}")
     end
   end
 

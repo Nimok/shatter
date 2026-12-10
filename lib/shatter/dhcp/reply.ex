@@ -23,13 +23,22 @@ defmodule Shatter.DHCP.Reply do
   @doc "ACK granting `lease`; ciaddr is echoed (non-zero for RENEWING / REBINDING)."
   @spec ack(map(), Lease.t(), Pool.t(), :inet.ip4_address()) :: map()
   def ack(request, %Lease{} = lease, %Pool{} = pool, server_ip) do
-    %{base(request) | ciaddr: request.ciaddr, yiaddr: lease.ip, options: [{53, @ack} | lease_options(pool, server_ip)]}
+    %{
+      base(request)
+      | ciaddr: request.ciaddr,
+        yiaddr: lease.ip,
+        options: [{53, @ack} | lease_options(pool, server_ip)]
+    }
   end
 
   @doc "ACK to a DHCPINFORM (§4.3.5): configuration only — yiaddr 0, no lease time."
   @spec inform_ack(map(), Pool.t(), :inet.ip4_address()) :: map()
   def inform_ack(request, %Pool{} = pool, server_ip) do
-    %{base(request) | ciaddr: request.ciaddr, options: [{53, @ack} | config_options(pool)] ++ [{54, server_ip}]}
+    %{
+      base(request)
+      | ciaddr: request.ciaddr,
+        options: [{53, @ack} | config_options(pool)] ++ [{54, server_ip}]
+    }
   end
 
   # §4.3.2: a NAK going through a relay must have the broadcast bit set,
@@ -61,7 +70,8 @@ defmodule Shatter.DHCP.Reply do
 
   # ── Private ────────────────────────────────────────────────────────────────
 
-  defp inform_ack?(reply), do: List.keyfind(reply.options, 53, 0) == {53, @ack} and Map.get(reply, :yiaddr) == @zero
+  defp inform_ack?(reply),
+    do: List.keyfind(reply.options, 53, 0) == {53, @ack} and Map.get(reply, :yiaddr) == @zero
 
   defp base(request) do
     %{
@@ -86,5 +96,6 @@ defmodule Shatter.DHCP.Reply do
   defp lease_options(pool, server_ip),
     do: config_options(pool) ++ [{51, pool.lease_duration_seconds}, {54, server_ip}]
 
-  defp config_options(pool), do: [{1, pool.subnet_mask}, {3, [pool.gateway]}, {6, pool.dns_servers}]
+  defp config_options(pool),
+    do: [{1, pool.subnet_mask}, {3, [pool.gateway]}, {6, pool.dns_servers}]
 end

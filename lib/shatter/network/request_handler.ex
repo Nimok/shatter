@@ -49,7 +49,12 @@ defmodule Shatter.Network.RequestHandler do
       lease: nil,
       pool: nil,
       offer: nil,
-      timeout: Keyword.get(opts, :timeout, Application.get_env(:shatter, :dhcp_handler_timeout, @default_timeout)),
+      timeout:
+        Keyword.get(
+          opts,
+          :timeout,
+          Application.get_env(:shatter, :dhcp_handler_timeout, @default_timeout)
+        ),
       server_ip: Keyword.get(opts, :server_ip, @zero)
     }
 
@@ -76,12 +81,19 @@ defmodule Shatter.Network.RequestHandler do
     discover = state.packet
 
     with {:ok, pool} <- Store.find_pool_for_giaddr(discover.giaddr),
-         {:ok, lease} <- Allocator.allocate(trim_chaddr(discover), pool, [{:requested_ip, ip_option(discover, 50)} | client_opts(discover)]) do
+         {:ok, lease} <-
+           Allocator.allocate(trim_chaddr(discover), pool, [
+             {:requested_ip, ip_option(discover, 50)} | client_opts(discover)
+           ]) do
       put_ip(lease.ip)
       offer = Reply.offer(discover, lease, pool, state.server_ip)
       send_reply(state, discover, offer)
       Logger.info("DHCP: OFFER sent")
-      Logger.debug("DHCP: offered from pool #{inspect(pool.id)}, xid #{discover.xid}, lease until #{lease.expires_at}")
+
+      Logger.debug(
+        "DHCP: offered from pool #{inspect(pool.id)}, xid #{discover.xid}, lease until #{lease.expires_at}"
+      )
+
       {:noreply, %{state | lease: lease, pool: pool, offer: offer}, state.timeout}
     else
       {:error, :no_pool} ->
@@ -113,14 +125,26 @@ defmodule Shatter.Network.RequestHandler do
       not addressed_to_us?(request, state.server_ip) ->
         # The client accepted another server's offer: ours is declined
         # (RFC 2131 §3.1 step 4), so free the address.
-        Logger.debug("DHCP: client chose server #{:inet.ntoa(ip_option(request, 54))}; offer withdrawn")
+        Logger.debug(
+          "DHCP: client chose server #{:inet.ntoa(ip_option(request, 54))}; offer withdrawn"
+        )
+
         withdraw_offer(state)
 
       requested_ip(request) != state.lease.ip ->
-        nak(state, request, "requested #{:inet.ntoa(requested_ip(request))}, not the offered address")
+        nak(
+          state,
+          request,
+          "requested #{:inet.ntoa(requested_ip(request))}, not the offered address"
+        )
 
       true ->
-        grant(state, request, state.pool, Allocator.bind(trim_chaddr(request), state.lease.ip, state.pool, client_opts(request)))
+        grant(
+          state,
+          request,
+          state.pool,
+          Allocator.bind(trim_chaddr(request), state.lease.ip, state.pool, client_opts(request))
+        )
     end
 
     {:stop, :normal, state}
@@ -176,7 +200,9 @@ defmodule Shatter.Network.RequestHandler do
          _ = put_ip(ip),
          {:ok, pool} <- Store.find_pool_for_ip(ip),
          {:ok, _} <- Allocator.decline(mac, ip, pool) do
-      Logger.warning("DHCP: #{Telemetry.format_mac(mac)} declined #{:inet.ntoa(ip)} (in use on the network); withheld for #{pool.lease_duration_seconds} s")
+      Logger.warning(
+        "DHCP: #{Telemetry.format_mac(mac)} declined #{:inet.ntoa(ip)} (in use on the network); withheld for #{pool.lease_duration_seconds} s"
+      )
     else
       other -> Logger.debug("DHCP: DECLINE ignored: #{inspect(other)}")
     end
@@ -224,7 +250,12 @@ defmodule Shatter.Network.RequestHandler do
           Logger.debug("DHCP: requested address is outside our range; REQUEST ignored")
 
         true ->
-          grant(state, request, pool, Allocator.renew(trim_chaddr(request), ip, pool, client_opts(request)))
+          grant(
+            state,
+            request,
+            pool,
+            Allocator.renew(trim_chaddr(request), ip, pool, client_opts(request))
+          )
       end
     end
   end
@@ -233,7 +264,12 @@ defmodule Shatter.Network.RequestHandler do
   # relay unicasts straight to us with giaddr 0.
   defp renew(state, request) do
     with {:ok, pool} <- Store.find_pool_for_ip(request.ciaddr) do
-      grant(state, request, pool, Allocator.renew(trim_chaddr(request), request.ciaddr, pool, client_opts(request)))
+      grant(
+        state,
+        request,
+        pool,
+        Allocator.renew(trim_chaddr(request), request.ciaddr, pool, client_opts(request))
+      )
     end
   end
 
@@ -242,11 +278,17 @@ defmodule Shatter.Network.RequestHandler do
   defp grant(state, request, pool, {:ok, lease}) do
     send_reply(state, request, Reply.ack(request, lease, pool, state.server_ip))
     Logger.info("DHCP: ACK sent")
-    Logger.debug("DHCP: bound in pool #{inspect(pool.id)} until #{lease.expires_at}, xid #{request.xid}")
+
+    Logger.debug(
+      "DHCP: bound in pool #{inspect(pool.id)} until #{lease.expires_at}, xid #{request.xid}"
+    )
   end
 
-  defp grant(state, request, _pool, {:error, :taken}), do: nak(state, request, "address is held for another client")
-  defp grant(state, request, _pool, {:error, :no_pool}), do: nak(state, request, "the pool was deleted")
+  defp grant(state, request, _pool, {:error, :taken}),
+    do: nak(state, request, "address is held for another client")
+
+  defp grant(state, request, _pool, {:error, :no_pool}),
+    do: nak(state, request, "the pool was deleted")
 
   defp grant(_state, _request, _pool, {:error, :not_found}),
     do: Logger.debug("DHCP: no record of this client on the address; REQUEST ignored")
@@ -262,7 +304,8 @@ defmodule Shatter.Network.RequestHandler do
   defp inform_pool(%{giaddr: @zero, ciaddr: ciaddr}) do
     # A client on our own segment with an address outside every pool still
     # gets the local network's configuration.
-    with {:error, :no_pool} <- Store.find_pool_for_ip(ciaddr), do: Store.find_pool_for_giaddr(@zero)
+    with {:error, :no_pool} <- Store.find_pool_for_ip(ciaddr),
+         do: Store.find_pool_for_giaddr(@zero)
   end
 
   defp inform_pool(%{giaddr: giaddr}), do: Store.find_pool_for_giaddr(giaddr)
@@ -271,8 +314,11 @@ defmodule Shatter.Network.RequestHandler do
 
   defp withdraw_offer(%{lease: %{ip: ip}, packet: discover}) do
     case Allocator.withdraw_offer(trim_chaddr(discover), ip) do
-      :ok -> :ok
-      {:error, reason} -> Logger.warning("DHCP: could not withdraw offer of #{:inet.ntoa(ip)}: #{inspect(reason)}")
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning("DHCP: could not withdraw offer of #{:inet.ntoa(ip)}: #{inspect(reason)}")
     end
   end
 
@@ -323,7 +369,8 @@ defmodule Shatter.Network.RequestHandler do
   end
 
   # `hlen` comes off the wire; clamp it so a bogus value can't raise.
-  defp trim_chaddr(%{chaddr: chaddr, hlen: hlen}), do: binary_part(chaddr, 0, min(hlen, byte_size(chaddr)))
+  defp trim_chaddr(%{chaddr: chaddr, hlen: hlen}),
+    do: binary_part(chaddr, 0, min(hlen, byte_size(chaddr)))
 
   defp put_ip({_, _, _, _} = ip), do: Logger.metadata(ip: to_string(:inet.ntoa(ip)))
 
