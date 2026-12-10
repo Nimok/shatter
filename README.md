@@ -246,6 +246,27 @@ Afterwards the runner fails if the server log contains any crash report.
 
 **Requirements and cleanup.** You need Docker. Compiled dependencies are cached in the Docker volumes `shatter-e2e-deps` and `shatter-e2e-build`; run `docker volume rm` on them to force a clean build.
 
+## Load tests (Docker)
+
+`e2e/load.sh` measures how much DHCP traffic one node handles, using ISC's `perfdhcp` (from Debian's `kea-admin` package, built locally into the image `shatter-load-perfdhcp`).
+
+```bash
+e2e/load.sh                          # ramp, storm, renew: ~5-10 min
+e2e/load.sh ramp                     # one scenario
+RATES="100 200 300" STEP_SECONDS=30 e2e/load.sh ramp
+STORM_CLIENTS=500 e2e/load.sh storm
+```
+
+**Setup.** One Shatter node and `perfdhcp` sit on the Docker network `shatter-load` (`10.79.0.0/16`). `perfdhcp` acts as a DHCP relay: every request carries `giaddr` set to its own address, so Shatter answers by unicast to port 67, and one container can simulate any number of clients with distinct MACs. The pool is a relay pool of up to 65,279 addresses on that `/16`. Each step starts a fresh server, with an empty Mnesia, so a collapse in one step does not affect the next. The server's memory is capped without swap (`MEM`, default `3g`), so a runaway server is OOM-killed instead of starving the Docker VM.
+
+| Scenario | What it does |
+|----------|--------------|
+| `ramp` | New clients (full DORA) at each rate in `RATES`, `STEP_SECONDS` each. Stops at the first rate with more than `MAX_DROP` % (default 1) unanswered packets, and reports the highest rate that held |
+| `storm` | `STORM_CLIENTS` clients start at once, retransmitting with back-off until all are bound (perfdhcp's avalanche scenario), as after a power cut. Fails if they are not all bound within `STORM_SECONDS` |
+| `renew` | `RENEW_RATE` new clients/s plus `RENEW_PERCENT` % as many renewals of leases already granted |
+
+**Output.** Per step: answered/sent, drop percentage and average/maximum latency for DISCOVER→OFFER, REQUEST→ACK and renewals, plus server-side figures. `e2e/load_sampler.exs` runs inside the server and prints a `LOADSTAT` line each second: offers, grants and allocation failures (by reason), Mnesia transaction restarts and commits, the UDP listener's message queue, live request handlers, lease count, memory and scheduler run queue. The raw `perfdhcp` output and each server log go to `e2e/load-results/<timestamp>/` (git-ignored). The server logs at `warning` by default; `LOG_LEVEL=info` includes the cost of per-exchange logging. The script exits 1 if the storm or renew scenario fails or a crash report appears. A ramp that stops at some rate is its result, not a failure. All settings are listed at the top of the script.
+
 ## HTTP API
 
 A JSON API for managing pools and inspecting leases, served by Bandit on the `:http_port` config key (default `4000`; `0` in tests picks a free port). Pools are stored in Mnesia, so a pool created on one node is used by every node in the cluster.
