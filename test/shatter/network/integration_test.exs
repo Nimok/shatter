@@ -22,6 +22,8 @@ defmodule Shatter.Network.IntegrationTest do
     {:atomic, :ok} = :mnesia.clear_table(:leases)
     {:atomic, :ok} = :mnesia.clear_table(:pools)
     :ok = Store.insert_pool(@pool)
+    # Offers start at range_start (next-fit cursor; see Shatter.Allocator).
+    :ok = Shatter.Allocator.reset_cursor(@pool.id)
 
     n = System.unique_integer([:positive])
     sup_name = :"handler_sup_#{n}"

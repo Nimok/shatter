@@ -16,6 +16,14 @@ defmodule Shatter.Pool do
     Enum.map(start_int..stop_int, &int_to_ip/1)
   end
 
+  @doc "The number of addresses in the pool's range."
+  @spec size(t()) :: pos_integer()
+  def size(%__MODULE__{range_start: start, range_end: stop}), do: ip_to_int(stop) - ip_to_int(start) + 1
+
+  @doc "The address `offset` places after the start of the range (`0 <= offset < size(pool)`)."
+  @spec ip_at(t(), non_neg_integer()) :: ip()
+  def ip_at(%__MODULE__{range_start: start}, offset), do: int_to_ip(ip_to_int(start) + offset)
+
   @spec contains?(t(), ip()) :: boolean()
   def contains?(%__MODULE__{range_start: start, range_end: stop}, ip) do
     ip_to_int(ip) in ip_to_int(start)..ip_to_int(stop)
