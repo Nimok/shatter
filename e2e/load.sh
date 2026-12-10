@@ -190,7 +190,7 @@ start_server() {
     -e LOG_LEVEL="$LOG_LEVEL" \
     -v "$REPO":/src:ro -v shatter-e2e-deps:/work/deps -v shatter-e2e-build:/work/_build "$ELIXIR" bash -c '
       set -e
-      tar -C /src --exclude=./_build --exclude=./deps --exclude=./.claude --exclude=./e2e/load-results -cf - . | tar -C /work -xf -
+      tar -C /src --exclude=./_build --exclude=./deps --exclude=./.claude --exclude=./e2e/load-results --exclude=./e2e/run-results -cf - . | tar -C /work -xf -
       cp /work/e2e/server_config.exs /work/config/dev.exs
       cd /work
       mix local.hex --force >/dev/null && mix local.rebar --force >/dev/null

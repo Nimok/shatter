@@ -492,7 +492,7 @@ def s_exhaustion_expiry_and_extension():
     when = time.strftime("%H:%M:%S", time.gmtime(t0)) + f".{int(t0 % 1 * 1000):03d} UTC"
     steps = ", ".join(f"{k} at t0+{v:.1f} s" for k, v in at.items())
     name = "A lease re-ACKed at t0+20 s is still held at t0+35 s (the ACK restarts the lease clock)"
-    if at["second burst"] - at["re-ACK"] >= LEASE:
+    if at["second burst done"] - at["re-DISCOVER"] >= LEASE:
         # The probe (or the whole Docker VM) was stalled, so the lease had ended
         # by the time it looked: the check says nothing about the server. A
         # wall clock that ran ahead of the monotonic one means the VM's clock was
@@ -500,8 +500,9 @@ def s_exhaustion_expiry_and_extension():
         jump = (time.time() - t0) - (time.monotonic() - t0_mono)
         why = (f"the wall clock jumped {jump:.0f} s ahead of the monotonic clock, as when the host wakes from sleep"
                if jump > 2 else "the probe or the server was held up (an overloaded or paused Docker VM?)")
-        report("FAIL", name, f"not checked, the run stalled: the second burst ran at t0+{at['second burst']:.0f} s, "
-                             f"after the re-ACKed lease had ended (t0+{at['re-ACK'] + LEASE:.0f} s); {why} "
+        report("FAIL", name, f"not checked, the run stalled: the second burst ended at t0+{at['second burst done']:.0f} s, "
+                             f"when the re-ACKed lease may already have ended (it began by t0+{at['re-DISCOVER']:.0f} s, "
+                             f"lease {LEASE} s); {why} "
                              f"({steps}). Rerun it")
     else:
         check(name, held not in ips2, f"{held} was offered to someone else (holder {holder}, t0 {when}; {steps})"

@@ -56,8 +56,8 @@ bad()  { echo "FAIL $*"; fail=$((fail + 1)); failures="${failures}FAIL $*
 "; }
 known(){ echo "GAP  $*"; gap=$((gap + 1)); }
 
-# A failed or aborted run (not one interrupted with Ctrl-C or SIGTERM) keeps
-# the server log, before the container goes.
+# A failed or aborted run keeps the server log (a run interrupted with Ctrl-C
+# or SIGTERM only if a check had already failed), before the container goes.
 save_results() {
   local dir
   case $1 in 0 | 130 | 143) [ "$fail" -gt 0 ] || return 0 ;; esac

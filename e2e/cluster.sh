@@ -74,8 +74,8 @@ HOSTS="shatter@$(dist_ip n1),shatter@$(dist_ip n2),shatter@$(dist_ip n3)"
 NODE_NAMES="['shatter@$(dist_ip n1)', 'shatter@$(dist_ip n2)', 'shatter@$(dist_ip n3)']"
 SERVER_IDS="['$(lan_ip n1)', '$(lan_ip n2)', '$(lan_ip n3)']"
 
-# A failed or aborted run (not one interrupted with Ctrl-C or SIGTERM) keeps
-# the node logs and the recorded ACKs (ip mac), before the containers go.
+# A failed or aborted run keeps the node logs (a run interrupted with Ctrl-C
+# or SIGTERM only if a check had already failed) and the recorded ACKs (ip mac), before the containers go.
 save_results() {
   local dir n
   case $1 in 0 | 130 | 143) [ "$fail" -gt 0 ] || return 0 ;; esac
