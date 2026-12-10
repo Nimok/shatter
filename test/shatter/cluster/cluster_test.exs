@@ -63,6 +63,27 @@ defmodule Shatter.Cluster.ClusterTest do
     assert call(n1, OnPeer, :lease_macs, []) == ["mac-a"]
   end
 
+  # Every node answers a broadcast DISCOVER, so the nodes allocate for the
+  # same client at once. The allocator's per-MAC lock makes them agree.
+  test "concurrent allocations for the same MACs on two nodes give each MAC one address and one lease record", ctx do
+    [n1, n2, _n3] = start_cluster(ctx, [:n1, :n2, :n3])
+    assert call(n1, OnPeer, :insert_pool, []) == :ok
+    macs = for i <- 1..100, do: "mac-#{i}"
+    start_at = System.os_time(:millisecond) + 500
+
+    [on_n1, on_n2] =
+      [n1, n2]
+      |> Enum.map(fn peer -> Task.async(fn -> call(peer, OnPeer, :allocate_together, [macs, start_at]) end) end)
+      |> Task.await_many(60_000)
+
+    for {{mac, r1}, {mac, r2}} <- Enum.zip(on_n1, on_n2) do
+      assert {{:ok, %{ip: ip}}, {:ok, %{ip: ip}}} = {r1, r2}
+    end
+
+    assert call(n1, OnPeer, :lease_macs, []) == Enum.sort(macs)
+    assert call(n2, OnPeer, :lease_macs, []) == Enum.sort(macs)
+  end
+
   test "a node started later joins the existing cluster as a disc replica", ctx do
     [n1, _n2] = start_cluster(ctx, [:n1, :n2])
     assert call(n1, OnPeer, :insert_pool, []) == :ok
@@ -100,6 +121,7 @@ defmodule Shatter.Cluster.ClusterTest do
     [n1, n2, n3] = start_cluster(ctx, [:n1, :n2, :n3])
     assert call(n1, OnPeer, :insert_pool, []) == :ok
     call(n3, OnPeer, :capture_telemetry, [])
+    assert {:ok, _} = call(n1, OnPeer, :allocate, ["mac-existing"])
 
     # Cut n3 off from n1 and n2.
     call(n3, OnPeer, :partition_from, [[n1.node, n2.node]])
@@ -110,15 +132,21 @@ defmodule Shatter.Cluster.ClusterTest do
 
     # The minority refuses to hand out an address; the majority keeps serving.
     assert call(n3, OnPeer, :allocate, ["mac-minority"]) == {:error, :no_majority}
+    # Not even a client that already has a lease, which the minority can read.
+    assert "mac-existing" in call(n3, OnPeer, :lease_macs, [])
+    assert call(n3, OnPeer, :allocate, ["mac-existing"]) == {:error, :no_majority}
     assert {:ok, %{granted_by_node: granted}} = call(n1, OnPeer, :allocate, ["mac-majority"])
     assert granted == n1.node
     assert %{mnesia_status: :no_majority} = call(n3, Shatter.Store, :status, [])
 
-    # GET /status still answers on the minority, with the counts it can read.
-    assert {200, %{"mnesia_status" => "no_majority", "lease_count" => 0, "leases_by_node" => %{}} = body} =
+    # GET /status still answers on the minority, with the counts it can read:
+    # its replica still holds mac-existing (granted by n1 before the cut).
+    n1_name = Atom.to_string(n1.node)
+
+    assert {200, %{"mnesia_status" => "no_majority", "lease_count" => 1, "leases_by_node" => %{^n1_name => 1}} = body} =
              call(n3, OnPeer, :get_status, [])
 
-    assert [%{"id" => "cluster_test_pool", "size" => 241, "active" => 0}] = body["pools"]
+    assert [%{"id" => "cluster_test_pool", "size" => 241, "active" => 1}] = body["pools"]
 
     events = call(n3, OnPeer, :telemetry_events, [])
     assert {[:shatter, :partition, :quorum_lost], %{}} in events
@@ -129,7 +157,7 @@ defmodule Shatter.Cluster.ClusterTest do
     call(n3, OnPeer, :heal_with, [[n1.node, n2.node]])
     call(n3, OnPeer, :connect, [[n1.node, n2.node]])
 
-    eventually(fn -> status(n3) == :running and call(n3, OnPeer, :lease_macs, []) == ["mac-majority"] end)
+    eventually(fn -> status(n3) == :running and call(n3, OnPeer, :lease_macs, []) == ["mac-existing", "mac-majority"] end)
     assert Enum.sort(call(n3, :mnesia, :system_info, [:running_db_nodes])) == sorted_nodes([n1, n2, n3])
 
     assert Enum.any?(call(n3, OnPeer, :telemetry_events, []), &match?({[:shatter, :partition, :healed], %{reloaded_from: [_ | _]}}, &1))
@@ -137,7 +165,7 @@ defmodule Shatter.Cluster.ClusterTest do
     # n3 allocates again, and the majority sees it.
     assert {:ok, %{granted_by_node: granted}} = call(n3, OnPeer, :allocate, ["mac-after-heal"])
     assert granted == n3.node
-    assert call(n1, OnPeer, :lease_macs, []) == ["mac-after-heal", "mac-majority"]
+    assert call(n1, OnPeer, :lease_macs, []) == ["mac-after-heal", "mac-existing", "mac-majority"]
   end
 
   test "GET /status counts leases per granting node, and answers 200 with nulls once Mnesia stops", ctx do

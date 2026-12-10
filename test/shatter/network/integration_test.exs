@@ -570,16 +570,16 @@ defmodule Shatter.Network.IntegrationTest do
     client_a = open_client()
     client_b = open_client()
 
-    xid_a = send_discover(client_a, @mac_a, port)
+    _xid_a = send_discover(client_a, @mac_a, port)
     _offer_a = recv_packet(client_a)
 
     xid_b = send_discover(client_b, @mac_b, port)
     offer_b = recv_packet(client_b)
 
-    # Look up handler_a by its {xid, chaddr} key in the registry — stable and unambiguous.
+    # Look up handler_a by its chaddr key in the registry — stable and unambiguous.
     handler_a_pid =
       Enum.reduce_while(1..30, nil, fn _, _ ->
-        case Registry.lookup(reg, {xid_a, @mac_a}) do
+        case Registry.lookup(reg, @mac_a) do
           [{pid, _}] when is_pid(pid) -> {:halt, pid}
           _ -> Process.sleep(10); {:cont, nil}
         end
