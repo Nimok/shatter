@@ -20,7 +20,16 @@ defmodule Shatter.AllocatorTest do
     {:atomic, :ok} = :mnesia.clear_table(:leases)
     {:atomic, :ok} = :mnesia.clear_table(:pools)
     :ok = Store.insert_pool(@pool)
+    :ok = Allocator.reset_cursor(@pool.id)
     :ok
+  end
+
+  # Offers every address in @pool to a fresh MAC; returns the leases in order.
+  defp fill_pool do
+    for i <- 1..Pool.size(@pool) do
+      assert {:ok, lease} = Allocator.allocate(<<0xAA, 0xBB, 0xCC, 0xDD, 0xEE, i>>, @pool)
+      lease
+    end
   end
 
   test "first allocation returns ok with a lease" do
@@ -37,7 +46,7 @@ defmodule Shatter.AllocatorTest do
   end
 
   test "expired lease IP is reallocated to a new MAC" do
-    assert {:ok, original} = Allocator.allocate(@mac, @pool)
+    [_, original, _] = fill_pool()
     expired = %{original | state: :expired}
     :ok = Store.update_lease(expired)
 
@@ -48,7 +57,7 @@ defmodule Shatter.AllocatorTest do
   end
 
   test "IP of a lease past its expires_at is reallocated to a new MAC, whatever its state" do
-    assert {:ok, original} = Allocator.allocate(@mac, @pool)
+    [original, _, _] = fill_pool()
     :ok = Store.update_lease(%{original | state: :bound, expires_at: DateTime.add(DateTime.utc_now(), -1, :second)})
 
     new_mac = <<0x11, 0x22, 0x33, 0x44, 0x55, 0x66>>
@@ -165,5 +174,105 @@ defmodule Shatter.AllocatorTest do
     assert {:ok, %{ip: {192, 168, 1, 100}}} = Allocator.allocate(@other_mac, @pool, requested_ip: {192, 168, 1, 102})
     third = <<0xAA, 0, 0, 0, 0, 3>>
     assert {:ok, %{ip: {192, 168, 1, 101}}} = Allocator.allocate(third, @pool, requested_ip: {10, 0, 0, 1})
+  end
+
+  # ── next-fit search ───────────────────────────────────────────────────────
+
+  test "successive clients get successive addresses; a released one waits for the wrap" do
+    assert {:ok, %{ip: {192, 168, 1, 100} = first}} = Allocator.allocate(@mac, @pool)
+    assert {:ok, _} = Allocator.release(@mac, first)
+
+    assert {:ok, %{ip: {192, 168, 1, 101}}} = Allocator.allocate(<<1::48>>, @pool)
+    assert {:ok, %{ip: {192, 168, 1, 102}}} = Allocator.allocate(<<2::48>>, @pool)
+    # Past the end of the range: wraps round to the released address.
+    assert {:ok, %{ip: {192, 168, 1, 100}}} = Allocator.allocate(<<3::48>>, @pool)
+    assert {:error, :pool_exhausted} = Allocator.allocate(<<4::48>>, @pool)
+  end
+
+  test "the search skips held and declined addresses, wrapping past the end of the range" do
+    lease_at({192, 168, 1, 100}, @other_mac, :bound, 600)
+    lease_at({192, 168, 1, 102}, <<9::48>>, :declined, 600)
+    assert {:ok, %{ip: {192, 168, 1, 101}}} = Allocator.allocate(@mac, @pool)
+
+    # The cursor is at .102 (declined), then wraps to .100 (bound) and .101.
+    :ok = Allocator.withdraw_offer(@mac, {192, 168, 1, 101})
+    assert {:ok, %{ip: {192, 168, 1, 101}}} = Allocator.allocate(<<1::48>>, @pool)
+  end
+
+  @big_pool %Pool{
+    id: :big_pool,
+    range_start: {10, 9, 0, 0},
+    range_end: {10, 9, 15, 255},
+    subnet_mask: {255, 255, 240, 0},
+    gateway: {10, 9, 0, 1},
+    dns_servers: [],
+    lease_duration_seconds: 3600
+  }
+
+  @seed_mac_prefix 0xEE
+
+  # Leases held for 10 minutes on the addresses at `offsets` in @big_pool.
+  defp seed_held(offsets) do
+    expires_at = DateTime.add(DateTime.utc_now(), 600, :second)
+
+    {:atomic, :ok} =
+      :mnesia.transaction(fn ->
+        Enum.each(offsets, fn i ->
+          record = {:leases, Pool.ip_at(@big_pool, i), <<@seed_mac_prefix, i::40>>, expires_at, :bound, nil, nil, nil, node()}
+          :ok = :mnesia.write(record)
+        end)
+      end)
+  end
+
+  defp setup_big_pool do
+    :ok = Store.insert_pool(@big_pool)
+    :ok = Allocator.reset_cursor(@big_pool.id)
+  end
+
+  test "a held run longer than the probe limit is skipped (table-scan fallback)" do
+    setup_big_pool()
+    seed_held(0..2_999)
+
+    assert {:ok, %{ip: ip}} = Allocator.allocate(@mac, @big_pool)
+    assert ip == Pool.ip_at(@big_pool, 3_000)
+    # The cursor moved past the run: the next client starts from there.
+    assert {:ok, %{ip: next}} = Allocator.allocate(@other_mac, @big_pool)
+    assert next == Pool.ip_at(@big_pool, 3_001)
+  end
+
+  test "in a pool of held leases, the expired, lapsed and deleted ones are found and reused" do
+    setup_big_pool()
+    seed_held(0..(Pool.size(@big_pool) - 1))
+    past = DateTime.add(DateTime.utc_now(), -1, :second)
+    expired = %Shatter.Lease{ip: Pool.ip_at(@big_pool, 1_000), mac: <<1::48>>, expires_at: past, state: :expired}
+    lapsed = %Shatter.Lease{ip: Pool.ip_at(@big_pool, 2_500), mac: <<2::48>>, expires_at: past, state: :offered}
+    :ok = Store.update_lease(expired)
+    :ok = Store.update_lease(lapsed)
+    {:atomic, :ok} = :mnesia.transaction(fn -> :mnesia.delete({:leases, Pool.ip_at(@big_pool, 4_000)}) end)
+
+    got =
+      for i <- 1..3 do
+        assert {:ok, %{ip: ip}} = Allocator.allocate(<<0xF0, i::40>>, @big_pool)
+        ip
+      end
+
+    assert got == Enum.map([1_000, 2_500, 4_000], &Pool.ip_at(@big_pool, &1))
+    assert {:error, :pool_exhausted} = Allocator.allocate(<<0xF1, 0::40>>, @big_pool)
+  end
+
+  test "concurrent allocations never offer the same address, nor a held one" do
+    setup_big_pool()
+    # Short holes between held runs, so concurrent searches walk the same runs.
+    held = Enum.reject(0..399, &(rem(&1, 7) == 0))
+    seed_held(held)
+    held_ips = MapSet.new(held, &Pool.ip_at(@big_pool, &1))
+
+    ips =
+      1..200
+      |> Task.async_stream(fn i -> Allocator.allocate(<<0xD0, i::40>>, @big_pool) end, max_concurrency: 32)
+      |> Enum.map(fn {:ok, {:ok, lease}} -> lease.ip end)
+
+    assert length(Enum.uniq(ips)) == 200
+    refute Enum.any?(ips, &MapSet.member?(held_ips, &1))
   end
 end

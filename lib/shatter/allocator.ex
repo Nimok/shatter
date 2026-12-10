@@ -14,6 +14,12 @@ defmodule Shatter.Allocator do
 
   `:expired` records, and any record past `expires_at`, hold nothing.
 
+  A client with no lease in the pool is offered the next free address after
+  the one this node offered last (next-fit, wrapping at the end of the range),
+  not the lowest free one: finding it takes a few record reads instead of a
+  scan of the whole table, and a released address is not handed straight to
+  the next client.
+
   An `:offered` record holds its address only briefly: `offer_hold_seconds`
   (config, default 60 s) or the pool's lease duration if that is shorter.
   The full lease starts at the ACK. The handler also withdraws an offer the
@@ -65,7 +71,7 @@ defmodule Shatter.Allocator do
 
         :error ->
           ip =
-            requested_free_ip(pool, opts[:requested_ip], now) || first_free_ip(pool, now) ||
+            requested_free_ip(pool, opts[:requested_ip], now) || next_free_ip(pool, now) ||
               :mnesia.abort(:pool_exhausted)
 
           write(%Lease{
@@ -161,6 +167,16 @@ defmodule Shatter.Allocator do
     end
   end
 
+  @doc false
+  # For tests: start the pool's next-fit search at the beginning of its range.
+  @spec reset_cursor(term()) :: :ok
+  def reset_cursor(pool_id) do
+    case :persistent_term.get({__MODULE__, :cursor, pool_id}, nil) do
+      nil -> :ok
+      ref -> :atomics.put(ref, 1, 0)
+    end
+  end
+
   # ── Private ────────────────────────────────────────────────────────────────
 
   defp claim(mac, ip, pool, opts, own_record_required?) do
@@ -227,14 +243,72 @@ defmodule Shatter.Allocator do
     if Pool.contains?(pool, ip) and free?, do: ip
   end
 
-  defp first_free_ip(%Pool{} = pool, now) do
+  # Next-fit search for a free address. Each pool has a per-node cursor (a
+  # hint, not state: losing it or racing on it never affects correctness). An
+  # allocation reserves the cursor's offset with one atomic add, so concurrent
+  # handlers start at different addresses, then reads candidates one by one from
+  # there, wrapping at the end of the range. Each `read/1` takes a record read
+  # lock and the `write/1` of the chosen address a write lock, so two
+  # transactions (on any node) can never both offer it, exactly as with a
+  # table scan. The cost is one read per held address walked over (usually
+  # none) instead of a scan of the whole `:leases` table under a table lock.
+  #
+  # When `@probe_limit` candidates in a row are held (a nearly full or
+  # fragmented pool) it falls back to one table scan, still starting at the
+  # cursor, so the worst case stays that of the plain scan.
+  @probe_limit 64
+
+  defp next_free_ip(%Pool{} = pool, now) do
+    size = Pool.size(pool)
+    cursor = cursor(pool)
+    start = rem(:atomics.add_get(cursor, 1, 1) - 1, size)
+
+    offset =
+      probe(pool, size, start, 0, min(size, @probe_limit), now) || scan(pool, size, start, now)
+
+    if offset do
+      # The next allocation starts after this one. The add above already
+      # points the cursor at start + 1.
+      if offset != start, do: :atomics.put(cursor, 1, offset + 1)
+      Pool.ip_at(pool, offset)
+    end
+  end
+
+  defp probe(_pool, _size, _start, limit, limit, _now), do: nil
+
+  defp probe(pool, size, start, i, limit, now) do
+    offset = rem(start + i, size)
+    lease = read(Pool.ip_at(pool, offset))
+
+    if lease && held?(lease, now), do: probe(pool, size, start, i + 1, limit, now), else: offset
+  end
+
+  defp scan(pool, size, start, now) do
     taken =
       :mnesia.match_object({:leases, :_, :_, :_, :_, :_, :_, :_, :_})
       |> Enum.map(&record_to_lease/1)
       |> Enum.filter(&held?(&1, now))
       |> MapSet.new(& &1.ip)
 
-    pool |> Pool.ip_range() |> Enum.find(&(not MapSet.member?(taken, &1)))
+    Enum.find_value(0..(size - 1)//1, fn i ->
+      offset = rem(start + i, size)
+      if not MapSet.member?(taken, Pool.ip_at(pool, offset)), do: offset
+    end)
+  end
+
+  defp cursor(%Pool{id: id}) do
+    key = {__MODULE__, :cursor, id}
+
+    case :persistent_term.get(key, nil) do
+      nil ->
+        # Two racing first allocations may each create one; either is fine.
+        ref = :atomics.new(1, signed: false)
+        :persistent_term.put(key, ref)
+        ref
+
+      ref ->
+        ref
+    end
   end
 
   defp ensure_pool!(%Pool{id: id}) do

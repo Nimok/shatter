@@ -23,6 +23,12 @@ defmodule Shatter.PoolTest do
            ]
   end
 
+  test "size and ip_at agree with ip_range" do
+    pool = %{small_pool() | range_start: {10, 0, 0, 250}, range_end: {10, 0, 1, 5}}
+    assert Pool.size(pool) == 12
+    assert Enum.map(0..11, &Pool.ip_at(pool, &1)) == Pool.ip_range(pool)
+  end
+
   test "contains? is true for IPs inside the range, inclusive" do
     assert Pool.contains?(small_pool(), {10, 0, 0, 1})
     assert Pool.contains?(small_pool(), {10, 0, 0, 3})
