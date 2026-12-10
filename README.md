@@ -296,7 +296,7 @@ A JSON API for managing pools and inspecting leases, served by Bandit on the `:h
 | `GET` | `/pools` | `200` | List all pools |
 | `DELETE` | `/pools/:id` | `204` | Delete a pool (`404` if it does not exist) |
 | `GET` | `/leases` | `200` | List active leases |
-| `GET` | `/status` | `200` | This node's view of the cluster, lease and pool counts, and Mnesia status |
+| `GET` | `/status` | `200` | This node's view of the cluster, lease counts per node, pool utilization, and Mnesia status |
 
 IP addresses are dotted-quad strings everywhere. Errors have a JSON body with an `error` message; unknown routes return `404 {"error": "not found"}`. If Mnesia cannot complete a transaction, the API returns `503 {"error": "storage unavailable"}`; a write on a node in a minority partition returns `503` with an `error` that starts with `no majority`. Reads keep working there. `GET /status` is the exception: it always returns `200`.
 
@@ -407,7 +407,18 @@ curl -s localhost:4000/status
 ```
 
 ```json
-{"node":"shatter@127.0.0.1","cluster_nodes":[],"lease_count":3,"pool_count":1,"mnesia_status":"running"}
+{
+  "node": "shatter@10.0.0.2",
+  "cluster_nodes": ["shatter@10.0.0.3"],
+  "lease_count": 3,
+  "pool_count": 2,
+  "mnesia_status": "running",
+  "leases_by_node": {"shatter@10.0.0.2": 2, "shatter@10.0.0.3": 1},
+  "pools": [
+    {"id": "lab", "size": 4, "active": 2, "declined": 1, "utilization": 0.75},
+    {"id": "office", "size": 101, "active": 1, "declined": 0, "utilization": 0.0099}
+  ]
+}
 ```
 
 A snapshot of this node's view, taken when the request arrives:
@@ -419,7 +430,21 @@ A snapshot of this node's view, taken when the request arrives:
 | `lease_count` | integer or `null` | Active leases, counted the same way as `GET /leases` |
 | `pool_count` | integer or `null` | All pools |
 | `mnesia_status` | string | `running`, `stopped` or `no_majority` |
+| `leases_by_node` | object or `null` | Active leases per node that granted them (`granted_by_node`), keyed by node name. Nodes with no active leases are left out. Counted from the replicated lease table, not from live membership, so a node that has left the cluster still appears while its leases are active. A lease with no recorded node is counted under `unknown` |
+| `pools` | array or `null` | One entry per pool, sorted by `id` (see below) |
+
+Each entry of `pools`:
+
+| Field | Type | Meaning |
+|-------|------|---------|
+| `id` | string | The pool's id |
+| `size` | integer | Addresses in the range, `range_start` to `range_end` inclusive |
+| `active` | integer | Active leases on addresses in the range |
+| `declined` | integer | Addresses in the range a client declined (DHCPDECLINE) that are still held; one is released at its `expires_at` |
+| `utilization` | number | `(active + declined) / size`, rounded to 4 decimals: the share of the pool that cannot be offered now. `1.0` is a full pool, `0.0` an unused one |
+
+"Active" means the same in every field: state `offered` or `bound`, `expires_at` still in the future, judged at one instant for the whole response. So the values of `leases_by_node` add up to `lease_count`, and the `active` counts of `pools` do too when every active lease lies in a pool (an address inside two overlapping ranges counts toward both). Expired leases count nowhere. The lease figures come from one dirty read of the lease table, which takes no lock, so polling `/status` never holds up allocation; on a busy node they may miss a write that is in flight.
 
 `mnesia_status` is `stopped` when Mnesia is not running on this node. It is `no_majority` when a table with majority enabled does not have a strict majority of its replicas reachable from this node, so writes to it would be refused (see "Clustering and partitions"). Both Shatter tables have majority enabled on a named node; an unnamed node has no majority to lose.
 
-The endpoint returns `200` whatever state the node is in, so it can be used to inspect a degraded node. A count that cannot be read (for example, because Mnesia is stopped) is `null`.
+The endpoint returns `200` whatever state the node is in, so it can be used to inspect a degraded node. A field that cannot be read (for example, because Mnesia is stopped) is `null`. On a node in a minority partition the counts are still read, from that node's own copy of the tables.

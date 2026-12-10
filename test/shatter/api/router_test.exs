@@ -452,7 +452,9 @@ defmodule Shatter.API.RouterTest do
                "cluster_nodes" => [],
                "lease_count" => 0,
                "pool_count" => 0,
-               "mnesia_status" => "running"
+               "mnesia_status" => "running",
+               "leases_by_node" => %{},
+               "pools" => []
              }
     end
 
@@ -482,22 +484,67 @@ defmodule Shatter.API.RouterTest do
     end
 
     test "returns 200 with null counts when Mnesia is stopped" do
-      opts = status_with(%{mnesia_status: :stopped, lease_count: nil, pool_count: nil})
+      opts = status_with(%{mnesia_status: :stopped, lease_count: nil, pool_count: nil, leases_by_node: nil, pools: nil})
 
       assert conn(:get, "/status") |> Router.call(opts) |> assert_json(200) == %{
                "node" => Atom.to_string(node()),
                "cluster_nodes" => [],
                "lease_count" => nil,
                "pool_count" => nil,
-               "mnesia_status" => "stopped"
+               "mnesia_status" => "stopped",
+               "leases_by_node" => nil,
+               "pools" => nil
              }
     end
 
     test "returns 200 and reports no_majority when the node has lost quorum" do
-      opts = status_with(%{mnesia_status: :no_majority, lease_count: 4, pool_count: 1})
+      opts =
+        status_with(%{
+          mnesia_status: :no_majority,
+          lease_count: 4,
+          pool_count: 1,
+          leases_by_node: %{"n1@host": 4},
+          pools: [%{id: "a", size: 10, active: 4, declined: 0, utilization: 0.4}]
+        })
 
-      assert %{"mnesia_status" => "no_majority", "lease_count" => 4, "pool_count" => 1} =
-               conn(:get, "/status") |> Router.call(opts) |> assert_json(200)
+      assert %{
+               "mnesia_status" => "no_majority",
+               "lease_count" => 4,
+               "pool_count" => 1,
+               "leases_by_node" => %{"n1@host" => 4},
+               "pools" => [%{"id" => "a", "size" => 10, "active" => 4, "declined" => 0, "utilization" => 0.4}]
+             } = conn(:get, "/status") |> Router.call(opts) |> assert_json(200)
+    end
+
+    test "leases_by_node and pools agree with lease_count, and pools are sorted by id" do
+      past = DateTime.add(DateTime.utc_now(), -60, :second)
+      :ok = Store.insert_pool(%{status_pool("b") | range_start: {10, 0, 0, 1}, range_end: {10, 0, 0, 4}})
+      :ok = Store.insert_pool(%{status_pool(:a) | range_start: {10, 0, 1, 1}, range_end: {10, 0, 1, 1}})
+      :ok = Store.insert_pool(%{status_pool("c") | range_start: {10, 0, 2, 1}, range_end: {10, 0, 2, 8}})
+
+      :ok = Store.insert_lease(status_lease({10, 0, 0, 1}, granted_by_node: :"n1@host"))
+      :ok = Store.insert_lease(status_lease({10, 0, 0, 2}, granted_by_node: :"n2@host", state: :offered))
+      :ok = Store.insert_lease(status_lease({10, 0, 0, 3}, granted_by_node: :"n1@host", state: :declined))
+      :ok = Store.insert_lease(status_lease({10, 0, 0, 4}, granted_by_node: :"n2@host", expires_at: past))
+      :ok = Store.insert_lease(status_lease({10, 0, 1, 1}, granted_by_node: :"n2@host"))
+
+      body = conn(:get, "/status") |> call() |> assert_json(200)
+
+      assert body["lease_count"] == 3
+      assert body["leases_by_node"] == %{"n1@host" => 1, "n2@host" => 2}
+      assert body["leases_by_node"] |> Map.values() |> Enum.sum() == body["lease_count"]
+
+      assert body["pools"] == [
+               %{"id" => "a", "size" => 1, "active" => 1, "declined" => 0, "utilization" => 1.0},
+               %{"id" => "b", "size" => 4, "active" => 2, "declined" => 1, "utilization" => 0.75},
+               %{"id" => "c", "size" => 8, "active" => 0, "declined" => 0, "utilization" => 0.0}
+             ]
+    end
+
+    test "a lease without granted_by_node is counted under \"unknown\"" do
+      :ok = Store.insert_lease(status_lease({10, 0, 0, 1}, granted_by_node: nil))
+
+      assert %{"lease_count" => 1, "leases_by_node" => %{"unknown" => 1}} = conn(:get, "/status") |> call() |> assert_json(200)
     end
   end
 
