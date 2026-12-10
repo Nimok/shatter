@@ -474,10 +474,12 @@ defmodule Shatter.Store do
     end
   end
 
+  # After the delete commits, the pool's next-fit cursors are dropped on every
+  # node (Shatter.Allocator.forget_pool/1).
   @spec delete_pool(term()) :: :ok | {:error, term()}
   def delete_pool(id) do
     case txn(fn -> :mnesia.delete(:pools, id, :write) end) do
-      {:ok, :ok} -> :ok
+      {:ok, :ok} -> Shatter.Allocator.forget_pool(id)
       {:error, reason} -> {:error, reason}
     end
   end
@@ -543,37 +545,125 @@ defmodule Shatter.Store do
 
   @type mnesia_status :: :running | :stopped | :no_majority
   @type table_info :: %{majority: boolean(), all_nodes: [node()], active_replicas: [node()]}
+  @type pool_usage :: %{
+          id: term(),
+          size: pos_integer(),
+          active: non_neg_integer(),
+          declined: non_neg_integer(),
+          utilization: float()
+        }
   @type status :: %{
           mnesia_status: mnesia_status(),
           lease_count: non_neg_integer() | nil,
-          pool_count: non_neg_integer() | nil
+          pool_count: non_neg_integer() | nil,
+          leases_by_node: %{optional(node() | nil) => pos_integer()} | nil,
+          pools: [pool_usage()] | nil
         }
 
   @doc """
-  A snapshot of this node's storage: the Mnesia status, the number of active
-  leases (see `Shatter.Lease.active?/2`) and the number of pools.
+  A snapshot of this node's storage:
 
-  Never raises or exits. A count that cannot be read (Mnesia stopped, the
-  transaction aborted) is `nil`. A count transaction that aborts with
-  `:no_majority` turns the status into `:no_majority`.
+    * `lease_count` — the leases active at `now` (see `Shatter.Lease.active?/2`).
+    * `pool_count` — the pools.
+    * `leases_by_node` — the active leases per `granted_by_node` (`nil` for a
+      lease without one); nodes with no active lease are left out. Read from
+      the replicated table, so a node that has left the cluster still appears
+      while its leases are active.
+    * `pools` — per pool, sorted by id: its `size`, the `active` leases in its
+      range, the `declined` addresses still held (`expires_at` after `now`) and
+      `utilization`, `(active + declined) / size` rounded to 4 decimals: the
+      share of the pool that cannot be offered now. An address inside two
+      overlapping ranges counts toward both.
+
+  `lease_count`, `leases_by_node` and `pools` come from one dirty scan of
+  `:leases` with the same `now`, so they agree with each other, and the scan
+  takes no lock that would hold up allocation: this is a monitoring view, not
+  a decision.
+
+  Never raises or exits. A field that cannot be read (Mnesia stopped, the
+  read aborted) is `nil`. A count transaction that aborts with `:no_majority`
+  turns the status into `:no_majority`.
   """
   @spec status(DateTime.t()) :: status()
   def status(now \\ DateTime.utc_now()) do
     case mnesia_status() do
       :stopped ->
-        %{mnesia_status: :stopped, lease_count: nil, pool_count: nil}
+        %{mnesia_status: :stopped, lease_count: nil, pool_count: nil, leases_by_node: nil, pools: nil}
 
       status ->
-        lease_count = count_active_leases(now)
+        leases = scan_leases(now)
         pool_count = count_pools()
 
-        status =
-          if Enum.any?([lease_count, pool_count], &match?({:error, :no_majority}, &1)),
-            do: :no_majority,
-            else: status
+        status = if match?({:error, :no_majority}, pool_count), do: :no_majority, else: status
 
-        %{mnesia_status: status, lease_count: ok_or_nil(lease_count), pool_count: ok_or_nil(pool_count)}
+        %{
+          mnesia_status: status,
+          lease_count: with({:ok, l} <- leases, do: {:ok, l.count}) |> ok_or_nil(),
+          pool_count: ok_or_nil(pool_count),
+          leases_by_node: with({:ok, l} <- leases, do: {:ok, l.by_node}) |> ok_or_nil(),
+          pools: pool_usage(leases) |> ok_or_nil()
+        }
     end
+  end
+
+  # One dirty pass over the leases that can hold an address. `:expired`
+  # records never do, so the match spec skips them; the expiry check needs
+  # DateTime.compare/2, which a match spec cannot do. Active goes through
+  # Lease.active?/2 so its definition lives in one place.
+  defp scan_leases(now) do
+    spec =
+      for state <- [:offered, :bound, :declined] do
+        {{:leases, :"$1", :_, :"$2", state, :_, :_, :_, :"$3"}, [], [{{:"$1", :"$2", state, :"$3"}}]}
+      end
+
+    safe_dirty(fn ->
+      {count, by_node, active, declined} =
+        :mnesia.dirty_select(:leases, spec)
+        |> Enum.reduce({0, %{}, [], []}, fn {ip, expires_at, state, node}, {count, by_node, active, declined} = acc ->
+          cond do
+            Lease.active?(%Lease{ip: ip, mac: nil, expires_at: expires_at, state: state}, now) ->
+              {count + 1, Map.update(by_node, node, 1, &(&1 + 1)), [ip_to_int(ip) | active], declined}
+
+            state == :declined and DateTime.compare(expires_at, now) == :gt ->
+              {count, by_node, active, [ip_to_int(ip) | declined]}
+
+            true ->
+              acc
+          end
+        end)
+
+      %{count: count, by_node: by_node, active: sorted_tuple(active), declined: sorted_tuple(declined)}
+    end)
+  end
+
+  defp pool_usage({:error, _} = err), do: err
+
+  defp pool_usage({:ok, leases}) do
+    safe_dirty(fn ->
+      :mnesia.dirty_match_object({:pools, :_, :_, :_, :_, :_, :_, :_, :_})
+      |> Enum.map(&record_to_pool/1)
+      |> Enum.sort_by(& &1.id)
+      |> Enum.map(fn %Pool{range_start: first, range_end: last} = pool ->
+        size = Pool.size(pool)
+        active = count_between(leases.active, ip_to_int(first), ip_to_int(last))
+        declined = count_between(leases.declined, ip_to_int(first), ip_to_int(last))
+        %{id: pool.id, size: size, active: active, declined: declined, utilization: Float.round((active + declined) / size, 4)}
+      end)
+    end)
+  end
+
+  defp sorted_tuple(ints), do: ints |> Enum.sort() |> List.to_tuple()
+
+  # The number of elements of the sorted tuple in `lo..hi`.
+  defp count_between(sorted, lo, hi), do: lower_bound(sorted, hi + 1) - lower_bound(sorted, lo)
+
+  # The index of the first element `>= x` (tuple_size when there is none).
+  defp lower_bound(sorted, x), do: lower_bound(sorted, x, 0, tuple_size(sorted))
+  defp lower_bound(_sorted, _x, lo, hi) when lo >= hi, do: lo
+
+  defp lower_bound(sorted, x, lo, hi) do
+    mid = div(lo + hi, 2)
+    if elem(sorted, mid) < x, do: lower_bound(sorted, x, mid + 1, hi), else: lower_bound(sorted, x, lo, mid)
   end
 
   @doc """
@@ -651,6 +741,9 @@ defmodule Shatter.Store do
   defp ok_or_nil({:error, _}), do: nil
 
   defp safe_txn(fun), do: safe(fn -> txn(fun) end, {:error, :mnesia_unavailable})
+
+  # Dirty operations exit with `{:aborted, reason}` when they cannot read.
+  defp safe_dirty(fun), do: safe(fn -> {:ok, fun.()} end, {:error, :mnesia_unavailable})
 
   defp safe(fun, fallback) do
     fun.()

@@ -139,6 +139,15 @@ defmodule Shatter.Cluster.ClusterTest do
     assert granted == n1.node
     assert %{mnesia_status: :no_majority} = call(n3, Shatter.Store, :status, [])
 
+    # GET /status still answers on the minority, with the counts it can read:
+    # its replica still holds mac-existing (granted by n1 before the cut).
+    n1_name = Atom.to_string(n1.node)
+
+    assert {200, %{"mnesia_status" => "no_majority", "lease_count" => 1, "leases_by_node" => %{^n1_name => 1}} = body} =
+             call(n3, OnPeer, :get_status, [])
+
+    assert [%{"id" => "cluster_test_pool", "size" => 241, "active" => 1}] = body["pools"]
+
     events = call(n3, OnPeer, :telemetry_events, [])
     assert {[:shatter, :partition, :quorum_lost], %{}} in events
     assert {[:shatter, :lease, :allocation_failed], %{mac: "mac-minority", reason: :no_majority}} in events
@@ -157,6 +166,26 @@ defmodule Shatter.Cluster.ClusterTest do
     assert {:ok, %{granted_by_node: granted}} = call(n3, OnPeer, :allocate, ["mac-after-heal"])
     assert granted == n3.node
     assert call(n1, OnPeer, :lease_macs, []) == ["mac-after-heal", "mac-existing", "mac-majority"]
+  end
+
+  test "GET /status counts leases per granting node, and answers 200 with nulls once Mnesia stops", ctx do
+    [n1, n2] = start_cluster(ctx, [:n1, :n2])
+    assert call(n1, OnPeer, :insert_pool, []) == :ok
+    assert {:ok, _} = call(n1, OnPeer, :allocate, ["mac-1"])
+    assert {:ok, _} = call(n2, OnPeer, :allocate, ["mac-2"])
+    assert {:ok, _} = call(n2, OnPeer, :allocate, ["mac-3"])
+
+    for peer <- [n1, n2] do
+      assert {200, body} = call(peer, OnPeer, :get_status, [])
+      assert body["lease_count"] == 3
+      assert body["leases_by_node"] == %{Atom.to_string(n1.node) => 1, Atom.to_string(n2.node) => 2}
+      assert [%{"id" => "cluster_test_pool", "active" => 3, "declined" => 0}] = body["pools"]
+    end
+
+    :stopped = call(n2, :mnesia, :stop, [])
+
+    assert {200, %{"mnesia_status" => "stopped", "lease_count" => nil, "pool_count" => nil, "leases_by_node" => nil, "pools" => nil}} =
+             call(n2, OnPeer, :get_status, [])
   end
 
   test "with two of three nodes down the last one stops allocating", ctx do

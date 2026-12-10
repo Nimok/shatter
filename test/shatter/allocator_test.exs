@@ -364,4 +364,54 @@ defmodule Shatter.AllocatorTest do
       receive do: ({:result, ^i, result} -> result)
     end
   end
+
+  # ── Next-fit cursor lifecycle ──────────────────────────────────────────────
+
+  defp cursor_ref(pool_id), do: :persistent_term.get({Allocator, :cursor, pool_id}, nil)
+
+  test "start_offset/2 spreads node names over the range" do
+    size = Pool.size(@big_pool)
+    offsets = Enum.map([:n1@host, :n2@host, :n3@host], &Allocator.start_offset(&1, size))
+
+    assert Enum.all?(offsets, &(&1 in 0..(size - 1)))
+    assert offsets == Enum.uniq(offsets)
+    assert Allocator.start_offset(:n1@host, size) == Allocator.start_offset(:n1@host, size)
+    assert Allocator.start_offset(:n1@host, 1) == 0
+  end
+
+  test "a new cursor starts at this node's offset, not at range_start" do
+    :ok = Store.insert_pool(@big_pool)
+    :ok = Allocator.forget_pool(@big_pool.id)
+
+    assert {:ok, %{ip: ip}} = Allocator.allocate(@mac, @big_pool)
+    assert ip == Pool.ip_at(@big_pool, Allocator.start_offset(node(), Pool.size(@big_pool)))
+  end
+
+  test "reset_cursor/1 starts the search at range_start, even before the cursor exists" do
+    :ok = Store.insert_pool(@big_pool)
+    :ok = Allocator.forget_pool(@big_pool.id)
+    :ok = Allocator.reset_cursor(@big_pool.id)
+
+    assert {:ok, %{ip: {10, 9, 0, 0}}} = Allocator.allocate(@mac, @big_pool)
+  end
+
+  test "deleting a pool erases its cursor; a re-created pool gets a fresh one" do
+    setup_big_pool()
+    assert {:ok, _} = Allocator.allocate(@mac, @big_pool)
+    old = cursor_ref(@big_pool.id)
+    assert old
+
+    assert :ok = Store.delete_pool(@big_pool.id)
+    assert cursor_ref(@big_pool.id) == nil
+
+    :ok = Store.insert_pool(@big_pool)
+    assert {:ok, %{ip: ip}} = Allocator.allocate(@other_mac, @big_pool)
+    assert ip == Pool.ip_at(@big_pool, Allocator.start_offset(node(), Pool.size(@big_pool)))
+    assert cursor_ref(@big_pool.id) not in [nil, old]
+  end
+
+  test "forget_pool/1 on a pool with no cursor is a no-op" do
+    assert :ok = Allocator.forget_pool(:never_allocated)
+    assert cursor_ref(:never_allocated) == nil
+  end
 end
