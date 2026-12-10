@@ -31,7 +31,7 @@ Shatter.Application
 - `Shatter.Pool` — pool struct with IP range enumeration
 - `Shatter.Store` — Mnesia layer; all reads and writes go through here
 - `Shatter.Allocator` — lease decisions, each in one Mnesia transaction: find-or-allocate (honouring a requested IP), bind, renew, release, decline
-- `Shatter.Network.RequestHandler` — a DISCOVER starts an exchange (OFFER, then wait for the REQUEST); every other message is answered once from the store
+- `Shatter.Network.RequestHandler` — a DISCOVER starts an exchange (OFFER, then wait for the REQUEST); every other message is answered once from the store. A client has at most one exchange per node: a DISCOVER with a new `xid` supersedes the one in progress
 
 ## DHCP behaviour
 
@@ -113,7 +113,7 @@ Both tables are `disc_copies` on every node and have `majority: true`. A node th
 
 ### Lease reaper
 
-Every node runs a `Shatter.LeaseReaper` that periodically deletes, in one Mnesia transaction, every lease whose `expires_at` has passed or whose state is `:expired`. Expired leases already stop holding their IP when `expires_at` passes; the reaper only cleans up their records. Concurrent sweeps from several nodes are harmless, and an aborted sweep is logged as a warning and retried at the next interval.
+Every node runs a `Shatter.LeaseReaper` that periodically deletes every lease whose `expires_at` has passed or whose state is `:expired`. Expired leases already stop holding their IP when `expires_at` passes; the reaper only cleans up their records. A sweep takes no table lock: a dirty `select` with a match spec picks the candidates without copying the rest of the table, and each is read again under its record's write lock, in transactions of up to 100, and deleted only if it is still reclaimable. (A sweep used to read the whole table under a table write lock, which held up every allocation for a few hundred milliseconds once a minute on a node with 100,000s of leases.) The sweep gives way to allocations: its transactions are never restarted, a batch that loses a lock conflict is retried once record by record, and a record still contested is left to the next sweep. An allocation reusing a lapsed address writes over its record anyway, and letting the sweep restart instead made it and the allocations restart each other, with Mnesia's backoff growing on every retry, for up to a minute under saturating load. Concurrent sweeps from several nodes are harmless, and an aborted sweep (for example on lost quorum) is logged as a warning and retried at the next interval; the leases it deleted before the abort are still reported.
 
 ```elixir
 # config/config.exs — default 60 s
@@ -290,14 +290,16 @@ e2e/load.sh                          # ramp, storm, renew: ~5-10 min
 e2e/load.sh ramp                     # one scenario
 RATES="100 200 300" STEP_SECONDS=30 e2e/load.sh ramp
 STORM_CLIENTS=500 e2e/load.sh storm
+RATES=400 RAMP_MACS=1000 e2e/load.sh ramp   # the same 1,000 clients over and over
+POOL_SIZE=50000 STORM_LAPSED=50000 LEASE_SECONDS=60 STORM_CLIENTS=5000 e2e/load.sh storm   # amid 50,000 lapsed leases
 ```
 
 **Setup.** One Shatter node and `perfdhcp` sit on the Docker network `shatter-load` (`10.79.0.0/16`). `perfdhcp` acts as a DHCP relay: every request carries `giaddr` set to its own address, so Shatter answers by unicast to port 67, and one container can simulate any number of clients with distinct MACs. The pool is a relay pool of up to 65,279 addresses on that `/16`. Each step starts a fresh server, with an empty Mnesia, so a collapse in one step does not affect the next. The server's memory is capped without swap (`MEM`, default `3g`), so a runaway server is OOM-killed instead of starving the Docker VM.
 
 | Scenario | What it does |
 |----------|--------------|
-| `ramp` | New clients (full DORA) at each rate in `RATES`, `STEP_SECONDS` each. Stops at the first rate with more than `MAX_DROP` % (default 1) unanswered packets, and reports the highest rate that held |
-| `storm` | `STORM_CLIENTS` clients start at once, retransmitting with back-off until all are bound (perfdhcp's avalanche scenario), as after a power cut. Fails if they are not all bound within `STORM_SECONDS` |
+| `ramp` | New clients (full DORA) at each rate in `RATES`, `STEP_SECONDS` each. Stops at the first rate with more than `MAX_DROP` % (default 1) unanswered packets, and reports the highest rate that held. `RAMP_MACS` (default 1,000,000) is how many MACs `perfdhcp` draws its clients from (`-R`): set low, the same clients come back again and again, each DORA finding its existing lease |
+| `storm` | `STORM_CLIENTS` clients start at once, retransmitting with back-off until all are bound (perfdhcp's avalanche scenario), as after a power cut. Fails if they are not all bound within `STORM_SECONDS`. With `STORM_LAPSED` set, that many clients first take leases of `LEASE_SECONDS` on the same server, and the storm starts in the second before the lease reaper's first sweep after those leases have lapsed, so it reuses their addresses while that sweep deletes them. The reaper interval is set for that, unless `REAPER_INTERVAL_MS` sets it (it defaults to 60,000 otherwise). Set `POOL_SIZE` to `STORM_LAPSED`, so the storm's next-fit search wraps round to the lapsed addresses |
 | `renew` | `RENEW_RATE` new clients/s plus `RENEW_PERCENT` % as many renewals of leases already granted |
 
 **A large network.** A pool holds at most 65,536 addresses, so a network of 250,000 clients is several relay subnets. The scenarios `ceiling`, `fill` and `steady` (not run by default) model `RELAYS` relays (default 5, at most 8), each with its own `/16` and a relay pool of `RELAY_POOL_SIZE` addresses (default 65,000: 325,000 in all, 77 % full with 250,000 clients; `RELAYS=4` makes it 96 %). They run on a second Docker network, `shatter-load-relays` (`10.80.0.0/13`): the server is `10.80.0.2`, relay *i* is `10.(79+i).0.10` with its pool from `10.(79+i).1.0`, and one `perfdhcp` container per relay runs in parallel. The leased addresses carry no traffic. Results are summed over the relays (answered and sent added up, average weighted by answered packets, the largest maximum), with one line per relay below.
@@ -322,6 +324,10 @@ FILL_RATE=5000 e2e/load.sh fill
 **Exclusive.** Only one `e2e/load.sh` runs at a time on a machine; a second one is refused. It waits for running `e2e/run.sh` and `e2e/cluster.sh` runs to finish, and new ones wait for it, so nothing else skews the measurement (see [Parallel runs](#parallel-runs-docker)).
 
 **Output.** Per step: answered/sent, drop percentage and average/maximum latency for DISCOVER→OFFER, REQUEST→ACK and renewals, plus server-side figures. `e2e/load_sampler.exs` runs inside the server and prints a `LOADSTAT` line each second: offers, grants and allocation failures (by reason), Mnesia transaction restarts and commits, the UDP listener's message queue, live request handlers, lease count, memory and scheduler run queue. The raw `perfdhcp` output and each server log go to `e2e/load-results/<timestamp>/` (git-ignored). The server logs at `warning` by default; `LOG_LEVEL=info` includes the cost of per-exchange logging. The script exits 1 if the storm or renew scenario fails or a crash report appears. A ramp that stops at some rate is its result, not a failure. All settings are listed at the top of the script.
+
+The sampler also reports what can stall the server for a moment: time spent in lease-reaper sweeps, in Mnesia transaction-log dumps and in rewriting whole tables to their `.DCD` files, the longest garbage collection over 50 ms, and Mnesia system events such as `mnesia_overload`. `fill`'s timeline has a column for each, per window, and the server log has a `LOADEVENT` line for each sweep, table dump, slow log dump, long GC or Mnesia event, plus a `LOADINFO` line with the `:leases` storage type and Mnesia's dump settings.
+
+**RAM or disc.** The load server is an unnamed node, so its tables are `ram_copies`: no transaction log, no dumps. `DISC_COPIES=1` runs it as a named node, as a release does, so `:leases` is `disc_copies` like in production. Measured with `fill` (250,000 clients at 2,000/s), the disc copy changes little. Mnesia dumps its log about every 1,000 writes (`dump_log_write_threshold`, so a few times a second here) and rewrites the whole `:leases` table to its `.DCD` file whenever the log has grown past a quarter of the table's size (`dc_dump_limit` 4): every second or so early on, every ~10 s at 200,000 leases, taking up to ~200 ms each and logging `Mnesia is overloaded: {dump_log, write_threshold}` while the next dump waits. None of that holds up a transaction: windows with a 200 ms table dump and no reaper sweep kept their maximum latency at a few milliseconds and had no transaction restarts. So Shatter keeps Mnesia's dump defaults. Raising `dump_log_write_threshold` or `dc_dump_limit` would only trade fewer, larger dumps for a longer log to replay when a node restarts, and lowering them more disk writes; neither is worth it while the dumps cost no latency. At 250,000 leases the `.DCD` file is about 75 MB (some 300 bytes a lease), one full rewrite of it takes about 200 ms, and a node restart reads it, plus a log of at most a quarter of its size, in well under a second (590 ms on a laptop).
 
 ## HTTP API
 

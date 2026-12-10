@@ -116,7 +116,7 @@ defmodule Shatter.LeaseReaperTest do
 
     delete_fun = fn _now ->
       send(parent, :swept)
-      {:error, :no_majority}
+      {:error, :no_majority, []}
     end
 
     reaper = start_reaper(interval_ms: 20, delete_fun: delete_fun)
