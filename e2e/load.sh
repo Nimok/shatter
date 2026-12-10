@@ -124,6 +124,8 @@ case " $SCENARIOS " in *" ceiling "* | *" fill "* | *" steady "*) relays_used=1 
 # and e2e/cluster.sh runs to finish, and they wait for it (e2e/slots.sh).
 . "$E2E/slots.sh"
 e2e_load_lock || exit 2
+# A host sleep freezes the Docker VM and would spoil the measurement.
+e2e_stay_awake
 
 fail=0
 mkdir -p "$OUT"
