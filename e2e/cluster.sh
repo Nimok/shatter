@@ -90,6 +90,7 @@ save_results() {
 
 cleanup() {
   save_results "$1"
+  rm -f "${ACKS:-}"
   if [ "${KEEP:-0}" = 1 ] && [ -n "$($D ps -q --filter "label=$LABEL" 2>/dev/null)" ]; then
     e2e_keep
     echo "KEEP=1: containers left running ($P-n1..n3); slot $SLOT stays taken while they run (docker rm -f them)"
@@ -319,7 +320,6 @@ for n in $NODES; do
     bad "$crashes crash report(s) on $n:"; echo "$log" | grep -E -A6 "terminating|\*\* \(" | head -30 | sed 's/^/   /'
   fi
 done
-rm -f "$ACKS"
 
 echo
 echo "cluster e2e: $pass pass, $fail fail"
