@@ -172,7 +172,7 @@ KEEP=1 e2e/cluster.sh     # leave the three node containers running afterwards
 | Heal | n2 restarted, n3 reconnected: n3 reloads from the majority by itself, sees the leases granted during the partition, and DHCP works on all three |
 | Restart | n3 stopped, leases granted meanwhile, n3 started: it loads its disc copy and has every lease of the run |
 
-Afterwards it fails if any node log contains a crash report. Its networks, containers and volumes (`shatter-cluster-deps`, `shatter-cluster-build`, `shatter-cluster-rel`) are separate from `e2e/run.sh`'s, so the two never clash.
+Afterwards it fails if any node log contains a crash report. Its networks, containers and volumes (`shatter-cluster-deps`, `shatter-cluster-build`, `shatter-cluster-rel`) are separate from `e2e/run.sh`'s, so the two never clash. The names and addresses above are slot 0's; a run in slot *n* uses `shatter-cluster-n-…` names, the LAN `10.78.2n.0/24` and the distribution network `10.78.(2n+1).0/24` (see [Parallel runs](#parallel-runs-docker)).
 
 ## Manual DHCP smoke test on macOS
 
@@ -229,7 +229,7 @@ e2e/run.sh            # ~3 min the first time, then ~2.5 min; exits 1 on any FAI
 KEEP=1 e2e/run.sh     # leave the server container running afterwards to inspect it
 ```
 
-**Setup.** The script creates the Docker network `10.77.0.0/24`. It then starts Shatter in an `elixir` container on UDP port 67, built from a copy of your working tree with uncommitted changes included. Finally it creates the pools in `e2e/pools.json` (30 s leases) through `POST /pools`, so the DHCP checks also cover pools created through the API. After the DHCP clients it checks `GET /leases`, `GET /status` and `DELETE /pools/:id` from another container. Every client runs on the same Docker network, where broadcasts work.
+**Setup.** The script creates the Docker network `10.77.0.0/24` (in slot 0; slot *n* uses `10.77.n.0/24`, see [Parallel runs](#parallel-runs-docker)). It then starts Shatter in an `elixir` container on UDP port 67, built from a copy of your working tree with uncommitted changes included. Finally it creates the pools in `e2e/pools.json` (30 s leases) through `POST /pools`, so the DHCP checks also cover pools created through the API. After the DHCP clients it checks `GET /leases`, `GET /status` and `DELETE /pools/:id` from another container. Every client runs on the same Docker network, where broadcasts work.
 
 | Client | What it checks |
 |--------|----------------|
@@ -242,9 +242,34 @@ Afterwards the runner fails if the server log contains any crash report.
 
 **Output.** Each line starts with `PASS`, `FAIL`, `GAP` or `NOTE`. A `GAP` is a known missing feature tied to an issue; it doesn't fail the run. Once the feature lands, turn that `GAP` into a hard check.
 
-**Adding a check.** Add a scenario function to `e2e/probe.py` and include it in the list at the bottom of the file. If it needs different pools, change `e2e/pools.json` and the constants at the top of `probe.py` together.
+**Adding a check.** Add a scenario function to `e2e/probe.py` and include it in the list at the bottom of the file. If it needs different pools, change `e2e/pools.json` and the constants at the top of `probe.py` together. Addresses in both are written from the run's network prefix (`NET` in `pools.json`, the `NET` variable in `probe.py`), never as literal `10.77.0.x`, so they work in every slot.
 
-**Requirements and cleanup.** You need Docker. Compiled dependencies are cached in the Docker volumes `shatter-e2e-deps` and `shatter-e2e-build`; run `docker volume rm` on them to force a clean build.
+**Requirements and cleanup.** You need Docker. Compiled dependencies are cached in the Docker volumes `shatter-e2e-deps` and `shatter-e2e-build` (`shatter-e2e-n-deps` and `-build` in slot *n*); run `docker volume rm` on them to force a clean build.
+
+## Parallel runs (Docker)
+
+Several `e2e/run.sh` and `e2e/cluster.sh` runs can go at once, from one checkout or from several worktrees: each run claims a *slot*, a number from 0 to 7, and keeps to its own containers, networks, subnets and build volumes. A single run gets slot 0, which has the names and subnets described above, so it looks and behaves as before.
+
+```bash
+e2e/run.sh & e2e/run.sh & e2e/cluster.sh & wait   # three slots
+E2E_SLOT=2 e2e/run.sh                              # force slot 2 (waits while it is busy)
+```
+
+| Slot *n* | `e2e/run.sh` | `e2e/cluster.sh` |
+|----------|--------------|------------------|
+| Names | `shatter-e2e-n`, `shatter-e2e-n-server` (slot 0: `shatter-e2e`, `shatter-e2e-server`) | `shatter-cluster-n-…` (slot 0: `shatter-cluster-…`) |
+| Subnets | `10.77.n.0/24` | LAN `10.78.2n.0/24`, distribution `10.78.(2n+1).0/24` |
+| Volumes | `shatter-e2e-n-deps`, `-build` | `shatter-cluster-n-deps`, `-build`, `-rel` |
+
+The subnets of different slots never overlap each other or the load test's (`10.79.0.0/16`, `10.80.0.0/13`). Every container and network of slot *n* also carries the label `shatter-e2e-slot=n`.
+
+**Claiming a slot.** A run takes the first free slot by creating the directory `/tmp/shatter-e2e-slots-<uid>/slot-n` (`mkdir` is atomic) with its PID and start time in it, and removes it when it exits: normally, on a failure, or on Ctrl-C / `SIGTERM`, after removing its containers and networks. Ctrl-C reaches the step's container too and stops the run at once; a `SIGTERM` sent to the script alone takes effect when the current step's container exits (at most about 70 s). A slot whose owner is no longer running (a run killed with `kill -9`, or a reboot) is stale and is reclaimed by the next run, which first removes whatever that run left behind. When all 8 slots are busy, a run waits for one. The lock directory sits at a fixed path rather than under `$TMPDIR`, which can differ between shells and sessions of one user: Docker names and subnets are global to the machine, so every checkout and worktree must see the same locks. Override it with `E2E_LOCK_DIR`. With `KEEP=1`, the slot stays taken until you remove its containers.
+
+**First run in a new slot.** Each slot compiles into its own volumes. A slot's volumes are created as a copy of slot 0's dependencies and build (without Shatter's own build output, which every run recompiles), so a new slot does not compile every dependency from scratch, as long as slot 0 has run once. Without slot 0's volumes, the first run in a slot compiles everything, which takes a few minutes longer.
+
+**Timing.** Concurrent runs share the Docker VM's CPUs, so each takes longer than it would alone.
+
+`e2e/load.sh` is exclusive: it is a measurement, so it takes the single lock `/tmp/shatter-e2e-slots-<uid>/load` instead of a slot. A second `e2e/load.sh` is refused with a message while one runs. A load test waits for the slot runs in progress to finish before it starts, and slot runs wait while a load test runs.
 
 ## Load tests (Docker)
 
@@ -283,6 +308,8 @@ FILL_RATE=5000 e2e/load.sh fill
 `perfdhcp -f` only renews leases it got in the same run, and never faster than its rate of new exchanges (`-r`). So in `steady` each relay's renewing `perfdhcp` uses `fill`'s MAC base: its "new" clients are `fill`'s clients coming back, whose DORA finds their existing lease, and it then renews each one once. The server sees `STEADY_RENEW_RATE` renewals/s plus as many DORAs on existing leases, more than a real network at T1, and no allocations from them; the lease count stays put apart from the genuinely new clients, which a second `perfdhcp` per relay sends from `10.(79+i).0.11`. `perfdhcp` derives each client's MAC from `-b` deterministically, and the large-network scenarios draw from 2³² MACs so a client never has two exchanges in flight at once.
 
 250,000 leases take about 0.3 GB on the server (about 0.85 KB a lease), so the default `MEM=3g` is enough. One `perfdhcp` process sends at least 4,000 new clients/s, so 5 relays cover the default ceiling rates.
+
+**Exclusive.** Only one `e2e/load.sh` runs at a time on a machine; a second one is refused. It waits for running `e2e/run.sh` and `e2e/cluster.sh` runs to finish, and new ones wait for it, so nothing else skews the measurement (see [Parallel runs](#parallel-runs-docker)).
 
 **Output.** Per step: answered/sent, drop percentage and average/maximum latency for DISCOVER→OFFER, REQUEST→ACK and renewals, plus server-side figures. `e2e/load_sampler.exs` runs inside the server and prints a `LOADSTAT` line each second: offers, grants and allocation failures (by reason), Mnesia transaction restarts and commits, the UDP listener's message queue, live request handlers, lease count, memory and scheduler run queue. The raw `perfdhcp` output and each server log go to `e2e/load-results/<timestamp>/` (git-ignored). The server logs at `warning` by default; `LOG_LEVEL=info` includes the cost of per-exchange logging. The script exits 1 if the storm or renew scenario fails or a crash report appears. A ramp that stops at some rate is its result, not a failure. All settings are listed at the top of the script.
 

@@ -6,6 +6,8 @@ After changing clustering or Mnesia handling (`Store`, `lib/shatter/cluster`, `A
 
 For changes meant to affect DHCP throughput or latency, compare `e2e/load.sh` before and after (see README "Load tests"). It is a measurement, not a regression gate.
 
+Parallel runs are safe: `e2e/run.sh` and `e2e/cluster.sh` each claim a free slot (0-7) on their own, with separate containers, networks, subnets and volumes, so runs from several worktrees or agents can overlap. No manual lock is needed; they wait when all slots are busy. `e2e/load.sh` is exclusive: a second one is refused, and it and the slot runs wait for each other (see README "Parallel runs"). When a run in a new slot starts without slot 0's build volumes, it compiles the deps from scratch first, which takes a few minutes longer.
+
 ## Agent skills
 
 ### Issue tracker

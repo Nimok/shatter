@@ -4,9 +4,9 @@
 #
 #   e2e/cluster.sh        # ~6 min (first run builds the release); exits 1 on any FAIL
 #
-# Topology. Each node (container shatter-cluster-n1..n3) runs a release built
-# from a copy of the working tree, named shatter@10.78.1.1<i>, and is attached
-# to two Docker networks:
+# Topology (slot 0; see Slots below). Each node (container
+# shatter-cluster-n1..n3) runs a release built from a copy of the working tree,
+# named shatter@10.78.1.1<i>, and is attached to two Docker networks:
 #   shatter-cluster-dist  10.78.1.0/24  Erlang distribution only (internal). Disconnecting
 #                                       a node from it partitions the cluster
 #                                       without touching DHCP or the API.
@@ -21,17 +21,31 @@
 # serves), heal (n2 restarted, n3 reconnected: n3 reloads from the majority
 # on its own), and a restart of n3 (rejoins with its disc data).
 #
-# Env: DOCKER (docker binary, default "docker"), KEEP=1 (leave the containers
-# running afterwards). Names, networks and volumes are distinct from
+# Slots. Several runs of this script and of e2e/run.sh can go at once: each
+# claims a slot n (e2e/slots.sh). Slot n uses the LAN 10.78.2n.0/24 and the
+# distribution network 10.78.(2n+1).0/24, and "-n" in its container, network
+# and volume names (shatter-cluster-1-n1, ...); slot 0 has no suffix. It waits
+# while e2e/load.sh runs.
+#
+# Env: DOCKER (docker binary, default "docker"), E2E_SLOT (force a slot),
+# KEEP=1 (leave the containers running afterwards; the slot stays taken until
+# you `docker rm -f` them). Names, networks and volumes are distinct from
 # e2e/run.sh's, so the two scripts never clash. Compiled deps and the release
-# are cached in the volumes shatter-cluster-deps, shatter-cluster-build and
-# shatter-cluster-rel; `docker volume rm` them to force a clean build.
+# are cached in the volumes shatter-cluster[-n]-deps, shatter-cluster[-n]-build
+# and shatter-cluster[-n]-rel; `docker volume rm` them to force a clean build.
+# A new slot's deps and build volumes start as a copy of slot 0's.
 set -uo pipefail
 
 D="${DOCKER:-docker}"
 E2E="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$E2E/.." && pwd)"
-P=shatter-cluster
+. "$E2E/slots.sh"
+e2e_claim_slot
+SFX=; [ "$SLOT" = 0 ] || SFX="-$SLOT"
+P=shatter-cluster$SFX
+LABEL="$E2E_LABEL=$SLOT"
+LAN_NET=10.78.$((2 * SLOT))      # first three octets of the LAN
+DIST_NET=10.78.$((2 * SLOT + 1)) # and of the distribution network
 DIST=$P-dist
 LAN=$P-lan
 NODES="n1 n2 n3"
@@ -39,7 +53,6 @@ ELIXIR=elixir:1.19
 PYTHON=python:3.12-slim
 CURL=curlimages/curl:8.11.1
 COOKIE=shatter-cluster-e2e
-HOSTS=shatter@10.78.1.11,shatter@10.78.1.12,shatter@10.78.1.13
 
 pass=0 fail=0
 ok()  { echo "PASS $*"; pass=$((pass + 1)); }
@@ -47,15 +60,24 @@ bad() { echo "FAIL $*"; fail=$((fail + 1)); }
 check() { local name=$1; shift; if "$@"; then ok "$name"; else bad "$name"; fi; }
 
 c()       { echo "$P-$1"; }
-dist_ip() { echo "10.78.1.1${1#n}"; }
-lan_ip()  { echo "10.78.0.1${1#n}"; }
+dist_ip() { echo "$DIST_NET.1${1#n}"; }
+lan_ip()  { echo "$LAN_NET.1${1#n}"; }
+HOSTS="shatter@$(dist_ip n1),shatter@$(dist_ip n2),shatter@$(dist_ip n3)"
+# The node names and the node LAN addresses (server ids) as Python lists.
+NODE_NAMES="['shatter@$(dist_ip n1)', 'shatter@$(dist_ip n2)', 'shatter@$(dist_ip n3)']"
+SERVER_IDS="['$(lan_ip n1)', '$(lan_ip n2)', '$(lan_ip n3)']"
 
 cleanup() {
-  [ "${KEEP:-0}" = 1 ] && { echo "KEEP=1: containers left running ($P-n1..n3)"; return; }
+  if [ "${KEEP:-0}" = 1 ] && $D ps -q --filter "label=$LABEL" | grep -q .; then
+    e2e_keep
+    echo "KEEP=1: containers left running ($P-n1..n3); slot $SLOT stays taken until you docker rm -f them"
+    return
+  fi
+  e2e_remove_slot
   for n in $NODES; do $D rm -f "$(c "$n")" >/dev/null 2>&1; done
   $D network rm "$DIST" "$LAN" >/dev/null 2>&1
 }
-trap cleanup EXIT
+trap 'cleanup; e2e_release' EXIT
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -71,12 +93,12 @@ status_is() { [ "$(status_field "$1" mnesia_status)" = "$2" ]; }
 peers_are() { [ "$(get "$1" /status | pyval "len(d['cluster_nodes'])" 2>/dev/null)" = "$2" ]; }
 
 # The HTTP API as an operator on the LAN sees it: body, newline, status code.
-api() { local n=$1; shift; $D run --rm --network "$LAN" "$CURL" -s -m 10 -w '\n%{http_code}' "$@" "http://$(lan_ip "$n"):4000${API_PATH}"; }
+api() { local n=$1; shift; $D run --rm --init --label "$LABEL" --network "$LAN" "$CURL" -s -m 10 -w '\n%{http_code}' "$@" "http://$(lan_ip "$n"):4000${API_PATH}"; }
 
 # Runs an Elixir expression on a node (release rpc) and prints its output.
 rpc() { $D exec "$(c "$1")" /rel/shatter/bin/shatter rpc "$2" 2>/dev/null; }
 
-client() { $D run --rm --network "$LAN" -v "$E2E":/e2e:ro "$PYTHON" python -I /e2e/cluster_client.py "$@"; }
+client() { $D run --rm --init --label "$LABEL" --network "$LAN" -v "$E2E":/e2e:ro "$PYTHON" python -I /e2e/cluster_client.py "$@"; }
 
 # Polls "$@" once a second for up to $1 seconds.
 wait_until() { local secs=$1; shift; for _ in $(seq 1 "$secs"); do "$@" && return 0; sleep 1; done; return 1; }
@@ -107,14 +129,17 @@ lease_set() { get "$1" /leases | python3 -c 'import json,sys; print(sorted((l["i
 
 # ── Setup ────────────────────────────────────────────────────────────────────
 
+e2e_remove_slot
 for n in $NODES; do $D rm -f "$(c "$n")" >/dev/null 2>&1; done
 $D network rm "$DIST" "$LAN" >/dev/null 2>&1
 for image in $ELIXIR $PYTHON $CURL; do
   $D image inspect "$image" >/dev/null 2>&1 || $D pull -q "$image" >/dev/null || { echo "cannot pull $image"; exit 2; }
 done
 
+e2e_seed_volume shatter-cluster-deps $P-deps "$ELIXIR"
+e2e_seed_volume shatter-cluster-build $P-build "$ELIXIR"
 echo "== building the release (MIX_ENV=prod) from the working tree"
-$D run --rm -v "$REPO":/src:ro -v $P-deps:/work/deps -v $P-build:/work/_build -v $P-rel:/rel "$ELIXIR" bash -c '
+$D run --rm --init --label "$LABEL" -v "$REPO":/src:ro -v $P-deps:/work/deps -v $P-build:/work/_build -v $P-rel:/rel "$ELIXIR" bash -c '
     set -e
     tar -C /src --exclude=./_build --exclude=./deps --exclude=./.claude -cf - . | tar -C /work -xf -
     cd /work
@@ -130,14 +155,14 @@ $D run --rm -v "$REPO":/src:ro -v $P-deps:/work/deps -v $P-build:/work/_build -v
 # cut off from the distribution network cannot reach its peers through it
 # (section 5 checks that it really loses them). Containers started without an
 # --ip (the clients) get addresses from .32-.63, away from the nodes and the pool.
-$D network create --internal --subnet 10.78.1.0/24 "$DIST" >/dev/null || exit 2
-$D network create --subnet 10.78.0.0/24 --ip-range 10.78.0.32/27 --gateway 10.78.0.1 "$LAN" >/dev/null || exit 2
+$D network create --label "$LABEL" --internal --subnet "$DIST_NET.0/24" "$DIST" >/dev/null || exit 2
+$D network create --label "$LABEL" --subnet "$LAN_NET.0/24" --ip-range "$LAN_NET.32/27" --gateway "$LAN_NET.1" "$LAN" >/dev/null || exit 2
 
 for n in $NODES; do
-  $D create --name "$(c "$n")" --hostname "$n" --network "$DIST" --ip "$(dist_ip "$n")" \
+  $D create --name "$(c "$n")" --label "$LABEL" --hostname "$n" --network "$DIST" --ip "$(dist_ip "$n")" \
     -v $P-rel:/rel:ro \
     -e RELEASE_DISTRIBUTION=name -e RELEASE_NODE="shatter@$(dist_ip "$n")" -e RELEASE_COOKIE=$COOKIE -e RELEASE_TMP=/tmp \
-    -e SHATTER_CLUSTER_HOSTS=$HOSTS -e SHATTER_DHCP_PORT=67 -e SHATTER_HTTP_PORT=4000 \
+    -e SHATTER_CLUSTER_HOSTS="$HOSTS" -e SHATTER_DHCP_PORT=67 -e SHATTER_HTTP_PORT=4000 \
     -e SHATTER_DHCP_SERVER_IP="$(lan_ip "$n")" -e SHATTER_MNESIA_DIR=/data/mnesia \
     -e SHATTER_FORMATION_WINDOW_MS=15000 \
     -e ERL_AFLAGS="-kernel net_ticktime 8" \
@@ -156,11 +181,12 @@ for n in $NODES; do
   s=$(get "$n" /status)
   echo "   $n: $s"
   check "$n: /status running, connected to the 2 other nodes" \
-    pycheck "d['mnesia_status'] == 'running' and sorted(d['cluster_nodes'] + [d['node']]) == ['shatter@10.78.1.11', 'shatter@10.78.1.12', 'shatter@10.78.1.13']" <<<"$s"
+    pycheck "d['mnesia_status'] == 'running' and sorted(d['cluster_nodes'] + [d['node']]) == $NODE_NAMES" <<<"$s"
 done
 tables=$(rpc n2 'IO.puts(inspect(for t <- [:leases, :pools], do: {t, Enum.sort(:mnesia.table_info(t, :disc_copies)), :mnesia.table_info(t, :majority)}))')
 echo "   tables on n2: $tables"
-expected='[{:leases, [:"shatter@10.78.1.11", :"shatter@10.78.1.12", :"shatter@10.78.1.13"], true}, {:pools, [:"shatter@10.78.1.11", :"shatter@10.78.1.12", :"shatter@10.78.1.13"], true}]'
+nodes="[:\"shatter@$(dist_ip n1)\", :\"shatter@$(dist_ip n2)\", :\"shatter@$(dist_ip n3)\"]"
+expected="[{:leases, $nodes, true}, {:pools, $nodes, true}]"
 check "both tables are disc_copies on all 3 nodes, with majority" [ "$tables" = "$expected" ]
 creators=0
 for n in $NODES; do creators=$((creators + $(logged "$n" "creating them on this node"))); done
@@ -168,7 +194,7 @@ check "exactly one node created the tables, the others joined ($creators creator
 
 # ── 2. Pools replicate ───────────────────────────────────────────────────────
 echo; echo "== 2. a pool created on n1 is listed by n2 and n3"
-pool='{"range_start":"10.78.0.100","range_end":"10.78.0.199","subnet_mask":"255.255.255.0","gateway":"10.78.0.1","dns_servers":["1.1.1.1"],"lease_duration_seconds":900,"local":true}'
+pool='{"range_start":"'$LAN_NET'.100","range_end":"'$LAN_NET'.199","subnet_mask":"255.255.255.0","gateway":"'$LAN_NET'.1","dns_servers":["1.1.1.1"],"lease_duration_seconds":900,"local":true}'
 out=$(API_PATH=/pools api n1 -X POST -H 'content-type: application/json' -d "$pool")
 echo "   POST n1 /pools -> $out"
 [ "${out: -3}" = 201 ] || { bad "POST /pools on n1 returned ${out: -3}"; exit 1; }
@@ -183,7 +209,7 @@ out=$(client dora --count 1)
 echo "   $out"
 record_acks "$out"
 check "the client got an ACK" pycheck "d['clients'][0]['ack'] is not None" <<<"$out"
-check "all three servers offered" pycheck "d['clients'][0]['offers'] == ['10.78.0.11', '10.78.0.12', '10.78.0.13']" <<<"$out"
+check "all three servers offered" pycheck "d['clients'][0]['offers'] == $SERVER_IDS" <<<"$out"
 for n in $NODES; do check "the lease is in GET /leases on $n" has_all_acks "$n"; done
 
 # ── 4. A burst of clients ────────────────────────────────────────────────────
@@ -209,15 +235,15 @@ check "n1 and n2 keep their majority" wait_until 30 all_running n1 n2
 out=$(client discover --wait 4)
 echo "   offers: $out"
 check "n3 offers nothing; n1 and n2 still offer" \
-  pycheck "sorted({o['server'] for o in d['offers']}) == ['10.78.0.11', '10.78.0.12']" <<<"$out"
+  pycheck "sorted({o['server'] for o in d['offers']}) == ['$(lan_ip n1)', '$(lan_ip n2)']" <<<"$out"
 out=$(client dora --count 5)
 record_acks "$out"
 check "5 clients get leases from n1 and n2 during the partition" \
-  pycheck "all(c['ack'] and c['ack']['server'] in ('10.78.0.11', '10.78.0.12') for c in d['clients'])" <<<"$out"
+  pycheck "all(c['ack'] and c['ack']['server'] in ('$(lan_ip n1)', '$(lan_ip n2)') for c in d['clients'])" <<<"$out"
 check "n3 logs that it dropped DISCOVERs for lack of a majority" log_has n3 "no offer for xid" ": :no_majority"
 # A pool that conflicts with nothing, so the write itself is what the minority refuses
 # (a duplicate of $pool would get 409 from the conflict check, which only reads).
-spare='{"range_start":"10.78.0.210","range_end":"10.78.0.220","subnet_mask":"255.255.255.0","gateway":"10.78.0.1","dns_servers":["1.1.1.1"],"lease_duration_seconds":900}'
+spare='{"range_start":"'$LAN_NET'.210","range_end":"'$LAN_NET'.220","subnet_mask":"255.255.255.0","gateway":"'$LAN_NET'.1","dns_servers":["1.1.1.1"],"lease_duration_seconds":900}'
 out=$(API_PATH=/pools api n3 -X POST -H 'content-type: application/json' -d "$spare")
 check "POST /pools on n3 is refused with 503 (got ${out: -3})" [ "${out: -3}" = 503 ]
 check "GET /pools on n3 still answers (reads need no majority)" pycheck "[p['id'] for p in d] == ['$id']" <<<"$(get n3 /pools)"
@@ -241,7 +267,7 @@ check "n3 reloaded its tables from the majority" log_has n3 "reloading the table
 out=$(client dora --count 3)
 record_acks "$out"
 check "DHCP works after the heal: 3 clients, offers from all three nodes" \
-  pycheck "all(c['ack'] and c['offers'] == ['10.78.0.11', '10.78.0.12', '10.78.0.13'] for c in d['clients'])" <<<"$out"
+  pycheck "all(c['ack'] and c['offers'] == $SERVER_IDS for c in d['clients'])" <<<"$out"
 
 # ── 8. Restart ───────────────────────────────────────────────────────────────
 echo; echo "== 8. n3 restarted; the cluster allocates while it is down"
