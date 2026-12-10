@@ -62,10 +62,12 @@
 #   RAMP_MACS [1000000] distinct MACs ramp draws its clients from (perfdhcp -R)
 #   MAX_DROP [1] (% drops above which a step fails)
 #   STORM_CLIENTS [2000]   STORM_SECONDS [120] (give up on the storm after this)
-#   STORM_LAPSED [0] clients that take a lease on the storm's server first, at
-#   2,000/s; the storm starts once their LEASE_SECONDS leases have lapsed, so
-#   it reuses their addresses while the reaper deletes them (set LEASE_SECONDS
-#   short and REAPER_INTERVAL_MS below the storm's length)
+#   STORM_LAPSED [0] clients that take a LEASE_SECONDS lease on the storm's
+#   server first, at 2,000/s. The storm then starts in the second before the
+#   reaper's first sweep, which comes once their leases have lapsed (its
+#   interval is set for that unless REAPER_INTERVAL_MS is), so the storm
+#   reuses their addresses while that sweep deletes them (with POOL_SIZE =
+#   STORM_LAPSED, so the storm's next-fit search starts over among them)
 #   RENEW_RATE [100]   RENEW_PERCENT [80]
 #   POOL_SIZE [65000] addresses (max 65279)
 #   LEASE_SECONDS [3600]   MEM [3g] (250k leases take ~0.3 GB)
@@ -108,7 +110,7 @@ MAX_DROP="${MAX_DROP:-1}"
 STORM_CLIENTS="${STORM_CLIENTS:-2000}"
 STORM_SECONDS="${STORM_SECONDS:-120}"
 STORM_LAPSED="${STORM_LAPSED:-0}"
-REAPER_INTERVAL_MS="${REAPER_INTERVAL_MS:-60000}"
+REAPER_INTERVAL_MS="${REAPER_INTERVAL_MS:-}"
 RENEW_RATE="${RENEW_RATE:-100}"
 RENEW_PERCENT="${RENEW_PERCENT:-80}"
 POOL_SIZE="${POOL_SIZE:-65000}"
@@ -197,7 +199,7 @@ start_server() {
   filled=0
   $D rm -f "$SERVER" >/dev/null 2>&1
   $D run -d --name "$SERVER" --network "$net" --ip "$ip" --memory "$MEM" --memory-swap "$MEM" \
-    -e LOG_LEVEL="$LOG_LEVEL" -e DISC_COPIES="$DISC_COPIES" -e REAPER_INTERVAL_MS="$REAPER_INTERVAL_MS" -e SHATTER_CLUSTER_STRATEGY=none -e SHATTER_FORMATION_WINDOW_MS=0 \
+    -e LOG_LEVEL="$LOG_LEVEL" -e DISC_COPIES="$DISC_COPIES" -e REAPER_INTERVAL_MS="${reaper_ms:-${REAPER_INTERVAL_MS:-60000}}" -e SHATTER_CLUSTER_STRATEGY=none -e SHATTER_FORMATION_WINDOW_MS=0 \
     -v "$REPO":/src:ro -v shatter-e2e-deps:/work/deps -v shatter-e2e-build:/work/_build "$ELIXIR" bash -c '
       set -e
       tar -C /src --exclude=./_build --exclude=./deps --exclude=./.claude --exclude=./e2e/load-results -cf - . | tar -C /work -xf -
@@ -244,14 +246,27 @@ run_step() {
   local label="$1" name="$2"; shift 2
   STEP_TIMEOUT=$((STEP_SECONDS + 30))
   [ "$name" = storm ] && STEP_TIMEOUT=$STORM_SECONDS
-  start_server || exit 2
-  local since=0
+  local since=0 reaper_ms="" first_sweep t
   if [ "$name" = storm ] && [ "$STORM_LAPSED" -gt 0 ]; then
-    echo "   $STORM_LAPSED clients take ${LEASE_SECONDS}s leases first; the storm starts once they have lapsed"
+    # The reaper's first sweep once the leases have lapsed (server seconds).
+    first_sweep=$((STORM_LAPSED / 2000 + LEASE_SECONDS + 30))
+    reaper_ms=${REAPER_INTERVAL_MS:-$((first_sweep * 1000))}
+    first_sweep=$((reaper_ms / 1000))
+  fi
+  start_server || exit 2
+  if [ -n "$reaper_ms" ]; then
+    echo "   $STORM_LAPSED clients take ${LEASE_SECONDS}s leases first; the storm starts just before the reaper's sweep at server second $first_sweep"
     STEP_TIMEOUT=$((STORM_LAPSED / 2000 + 60)) perfdhcp -r 2000 -n "$STORM_LAPSED" -R "$MANY" -W 2000000 >"$OUT/$name-lapsed.perfdhcp.txt"
-    sleep $((LEASE_SECONDS + 1))
+    STEP_TIMEOUT=$STORM_SECONDS
+    while :; do
+      t=$($D logs "$SERVER" 2>&1 | sed -n 's/^LOADSTAT t=\([0-9]*\).*/\1/p' | tail -1)
+      [ "${t:-0}" -ge $((first_sweep - 2)) ] && break
+      [ "$(server_state)" = running ] || break
+      sleep 0.5
+    done
+    if [ "${t:-0}" -ge "$first_sweep" ]; then echo "   the pre-fill ran past the reaper's first sweep (raise REAPER_INTERVAL_MS)"; fi
     # Server seconds so far, so the report counts only the storm's samples.
-    since=$($D logs "$SERVER" 2>&1 | sed -n 's/^LOADSTAT t=\([0-9]*\).*/\1/p' | tail -1)
+    since=$t
   fi
   perfdhcp "$@" >"$OUT/$name.perfdhcp.txt"
   report_step "$label" "$name" "$OUT/$name.perfdhcp.txt" --since "${since:-0}"
