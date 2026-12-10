@@ -265,6 +265,25 @@ STORM_CLIENTS=500 e2e/load.sh storm
 | `storm` | `STORM_CLIENTS` clients start at once, retransmitting with back-off until all are bound (perfdhcp's avalanche scenario), as after a power cut. Fails if they are not all bound within `STORM_SECONDS` |
 | `renew` | `RENEW_RATE` new clients/s plus `RENEW_PERCENT` % as many renewals of leases already granted |
 
+**A large network.** A pool holds at most 65,536 addresses, so a network of 250,000 clients is several relay subnets. The scenarios `ceiling`, `fill` and `steady` (not run by default) model `RELAYS` relays (default 5, at most 8), each with its own `/16` and a relay pool of `RELAY_POOL_SIZE` addresses (default 65,000: 325,000 in all, 77 % full with 250,000 clients; `RELAYS=4` makes it 96 %). They run on a second Docker network, `shatter-load-relays` (`10.80.0.0/13`): the server is `10.80.0.2`, relay *i* is `10.(79+i).0.10` with its pool from `10.(79+i).1.0`, and one `perfdhcp` container per relay runs in parallel. The leased addresses carry no traffic. Results are summed over the relays (answered and sent added up, average weighted by answered packets, the largest maximum), with one line per relay below.
+
+```bash
+e2e/load.sh ceiling                   # how many new clients/s, over 5 relays
+e2e/load.sh fill steady               # 250,000 clients from cold, then the steady state
+RELAYS=4 e2e/load.sh fill steady      # the same, 96 % full
+FILL_RATE=5000 e2e/load.sh fill
+```
+
+| Scenario | What it does |
+|----------|--------------|
+| `ceiling` | Like `ramp`, with total rates from `CEILING_RATES` (default 2,400 up to 21,600/s) split over the relays, on a fresh server per step. Skips a rate whose clients do not fit the pools, and stops early if `perfdhcp` could not send at the rate asked (the step then says nothing about the server) |
+| `fill` | Cold start: `FILL_CLIENTS` (default 250,000) new clients at `FILL_RATE`/s in total (default 2,000) until all are bound, as when a whole network comes back after an outage. Reports how many were bound (perfdhcp does not retry a lost exchange), the time until the last ACK, and a table of DISCOVER→OFFER and REQUEST→ACK average/maximum per `FILL_WINDOW` seconds (default 10) with the number of clients bound so far and the server's memory, transaction restarts and listener queue, from `perfdhcp -x t`'s per-exchange timestamps |
+| `steady` | On the server `fill` left behind (it runs `fill` first if needed): the steady state of one-hour leases, renewals at T1 of `STEADY_RENEW_RATE`/s (default `FILL_CLIENTS`/1800, 139/s) plus `STEADY_NEW_RATE` new clients/s (default 10) for `STEADY_SECONDS` (default 120) |
+
+`perfdhcp -f` only renews leases it got in the same run, and never faster than its rate of new exchanges (`-r`). So in `steady` each relay's renewing `perfdhcp` uses `fill`'s MAC base: its "new" clients are `fill`'s clients coming back, whose DORA finds their existing lease, and it then renews each one once. The server sees `STEADY_RENEW_RATE` renewals/s plus as many DORAs on existing leases, more than a real network at T1, and no allocations from them; the lease count stays put apart from the genuinely new clients, which a second `perfdhcp` per relay sends from `10.(79+i).0.11`. `perfdhcp` derives each client's MAC from `-b` deterministically, and the large-network scenarios draw from 2³² MACs so a client never has two exchanges in flight at once.
+
+250,000 leases take about 0.3 GB on the server (about 0.85 KB a lease), so the default `MEM=3g` is enough. One `perfdhcp` process sends at least 4,000 new clients/s, so 5 relays cover the default ceiling rates.
+
 **Output.** Per step: answered/sent, drop percentage and average/maximum latency for DISCOVER→OFFER, REQUEST→ACK and renewals, plus server-side figures. `e2e/load_sampler.exs` runs inside the server and prints a `LOADSTAT` line each second: offers, grants and allocation failures (by reason), Mnesia transaction restarts and commits, the UDP listener's message queue, live request handlers, lease count, memory and scheduler run queue. The raw `perfdhcp` output and each server log go to `e2e/load-results/<timestamp>/` (git-ignored). The server logs at `warning` by default; `LOG_LEVEL=info` includes the cost of per-exchange logging. The script exits 1 if the storm or renew scenario fails or a crash report appears. A ramp that stops at some rate is its result, not a failure. All settings are listed at the top of the script.
 
 ## HTTP API
