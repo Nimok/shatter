@@ -150,6 +150,31 @@ Integration tests run against a real single-node Mnesia instance (`:ram_copies` 
 
 The multi-node tests in `test/shatter/cluster/cluster_test.exs` (tag `:cluster`, about 15 s) start real named Shatter nodes on this machine with OTP's `:peer`, each with its own Mnesia directory and disc copies: cluster formation, a node joining later or while another is down, a partition (simulated by cookie and disconnect) with allocation refused on the minority and automatic recovery after the heal, two of three nodes down, and a restart. They need `epmd`, which the peers start themselves. Skip them with `mix test --exclude cluster`.
 
+## Docker lab
+
+`lab/compose.yaml` runs a three-node Shatter cluster with one Linux client per node, for poking at by hand:
+
+```
+client1 ── lan1 10.88.1.0/24 ── router1 ─┐
+client2 ── lan2 10.88.2.0/24 ── router2 ─┼── core 10.88.0.0/24 ── node1 .11, node2 .12, node3 .13
+client3 ── lan3 10.88.3.0/24 ── router3 ─┘
+```
+
+```bash
+docker compose -f lab/compose.yaml up --build -d
+docker compose -f lab/compose.yaml logs -f client1 client2 client3   # bound / renew events
+curl -s localhost:4001/leases     # node1; node2 is on 4002, node3 on 4003
+curl -s localhost:4002/status
+docker compose -f lab/compose.yaml exec client1 ping 10.88.2.100
+docker compose -f lab/compose.yaml stop node1                         # client1 loses its server
+docker compose -f lab/compose.yaml down
+```
+
+- **Nodes** run a release built from the working tree (`lab/Dockerfile`). They form the cluster over `core` with the `epmd` strategy. Each node's HTTP API is published on `127.0.0.1:4001`–`4003`.
+- **Routers** (Alpine with `dhcp-helper`, `lab/router.sh`) each relay their LAN's DHCP to one node, so each client is served by its own node. A router also routes its LAN to the other LANs and to the nodes, and NATs it to the internet. The nodes route each LAN back through its router, because replies to unicast renewals go straight to the client's address.
+- **Pools**: a one-shot `pools` container creates one relayed (`local: false`) pool per LAN through node1: `.100`–`.150`, the LAN's router `.2` as gateway, and 120 s leases, so the clients renew every minute. The pools are in Mnesia, so every node sees them, and every node sees every lease.
+- **Clients** are plain `alpine` containers that run busybox `udhcpc`, the DHCP client in Alpine's base image. Their hook script (`lab/client-hook.sh`) replaces the address Docker gave them with the leased one, and sets the default route and `resolv.conf` from the lease. Each client sends its hostname (option 12), so `GET /leases` shows which client holds which address and which node granted it.
+
 ## Cluster tests (Docker)
 
 `e2e/cluster.sh` runs the cluster over real networks: three nodes in Docker, a partition by network disconnect, a killed node, healing and a restart, with real DHCP clients.
