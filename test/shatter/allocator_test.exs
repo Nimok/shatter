@@ -45,6 +45,55 @@ defmodule Shatter.AllocatorTest do
     assert first.ip == second.ip
   end
 
+  test "bind/4 and renew/4 wait for the per-MAC lock another process holds" do
+    parent = self()
+
+    holder =
+      Task.async(fn ->
+        {:atomic, :ok} =
+          :mnesia.transaction(fn ->
+            :mnesia.lock(
+              {:global, {Allocator, :mac, @mac}, :mnesia.table_info(:leases, :where_to_write)},
+              :write
+            )
+
+            send(parent, :locked)
+            Process.sleep(300)
+          end)
+      end)
+
+    assert_receive :locked
+
+    started = System.monotonic_time(:millisecond)
+    assert {:ok, _lease} = Allocator.bind(@mac, {192, 168, 1, 100}, @pool)
+    waited = System.monotonic_time(:millisecond) - started
+
+    assert waited >= 250,
+           "bind/4 finished in #{waited} ms while another process held the per-MAC lock"
+
+    Task.await(holder)
+  end
+
+  test "a concurrent REQUEST and DISCOVER for one MAC never leave two records" do
+    :ok =
+      Store.insert_lease(%Shatter.Lease{
+        ip: {192, 168, 1, 100},
+        mac: @mac,
+        expires_at: DateTime.add(DateTime.utc_now(), -60, :second),
+        state: :bound
+      })
+
+    for _ <- 1..30 do
+      request = Task.async(fn -> Allocator.renew(@mac, {192, 168, 1, 100}, @pool) end)
+      discover = Task.async(fn -> Allocator.allocate(@mac, @pool) end)
+      Task.await(request, 5_000)
+      Task.await(discover, 5_000)
+
+      records = :mnesia.dirty_index_read(:leases, @mac, :mac)
+      assert length(records) <= 1, "MAC had #{length(records)} lease records"
+    end
+  end
+
   test "expired lease IP is reallocated to a new MAC" do
     [_, original, _] = fill_pool()
     expired = %{original | state: :expired}

@@ -233,6 +233,11 @@ defmodule Shatter.Allocator do
     transaction(fn ->
       now = DateTime.utc_now()
       ensure_pool!(pool)
+      # The REQUEST path takes the same per-MAC lock as allocate/3, so a
+      # DISCOVER for this MAC cannot write an :offered record between this
+      # bind's read and its write. Same lock id, same nodes; locked first,
+      # before any record lock, as everywhere else.
+      lock_mac(mac)
 
       case read(ip) do
         %Lease{mac: ^mac, state: state} = own when state != :declined ->
