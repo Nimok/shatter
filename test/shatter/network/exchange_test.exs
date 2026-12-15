@@ -47,6 +47,7 @@ defmodule Shatter.Network.ExchangeTest do
       start_supervised!(
         {Listener,
          port: 0,
+         reply_to_sender: true,
          handler_supervisor: sup,
          handler_registry: reg,
          server_ip: @server_ip,

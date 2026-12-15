@@ -3,6 +3,33 @@ defmodule Shatter.DHCP.Packet do
 
   alias Shatter.DHCP.Options
 
+  @type message_type ::
+          :discover | :offer | :request | :decline | :ack | :nak | :release | :inform
+
+  # Option 53 (DHCP message type) values, RFC 2132 §9.6.
+  @message_types %{
+    1 => :discover,
+    2 => :offer,
+    3 => :request,
+    4 => :decline,
+    5 => :ack,
+    6 => :nak,
+    7 => :release,
+    8 => :inform
+  }
+
+  @doc """
+  The packet's DHCP message type (option 53), or `nil` if it has none or an
+  unknown one.
+  """
+  @spec message_type(map()) :: message_type() | nil
+  def message_type(%{options: options}) do
+    case List.keyfind(options, 53, 0) do
+      {53, code} -> Map.get(@message_types, code)
+      nil -> nil
+    end
+  end
+
   @spec parse(binary()) :: {:ok, map()} | {:error, atom()}
   def parse(<<
         op,

@@ -220,7 +220,10 @@ defmodule Shatter.TelemetryTest do
       start_supervised!({HandlerSupervisor, [name: sup]})
 
       listener =
-        start_supervised!({Listener, port: 0, handler_supervisor: sup, handler_registry: reg})
+        start_supervised!(
+          {Listener,
+           port: 0, reply_to_sender: true, handler_supervisor: sup, handler_registry: reg}
+        )
 
       {:ok, client} = :gen_udp.open(0, [:binary, active: true])
       on_exit(fn -> :gen_udp.close(client) end)

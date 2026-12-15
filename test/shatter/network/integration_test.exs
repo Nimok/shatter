@@ -34,7 +34,8 @@ defmodule Shatter.Network.IntegrationTest do
 
     listener_pid =
       start_supervised!(
-        {Listener, port: 0, handler_supervisor: sup_name, handler_registry: reg_name}
+        {Listener,
+         port: 0, reply_to_sender: true, handler_supervisor: sup_name, handler_registry: reg_name}
       )
 
     port = Listener.port(listener_pid)
@@ -595,7 +596,11 @@ defmodule Shatter.Network.IntegrationTest do
     listener_pid =
       start_supervised!(
         {Listener,
-         port: 0, handler_supervisor: sup, handler_registry: reg, handler_timeout: 5_000},
+         port: 0,
+         reply_to_sender: true,
+         handler_supervisor: sup,
+         handler_registry: reg,
+         handler_timeout: 5_000},
         id: :crash_test_listener
       )
 

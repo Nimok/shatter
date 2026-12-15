@@ -54,7 +54,12 @@ defmodule Shatter.Network.LeaseLifecycleTest do
 
     listener =
       start_supervised!(
-        {Listener, port: 0, handler_supervisor: sup, handler_registry: reg, server_ip: @server_ip}
+        {Listener,
+         port: 0,
+         reply_to_sender: true,
+         handler_supervisor: sup,
+         handler_registry: reg,
+         server_ip: @server_ip}
       )
 
     {:ok, client} = :gen_udp.open(0, [:binary, active: true])

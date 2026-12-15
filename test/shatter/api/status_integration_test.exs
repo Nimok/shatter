@@ -32,7 +32,8 @@ defmodule Shatter.API.StatusIntegrationTest do
 
     listener =
       start_supervised!(
-        {Listener, port: 0, handler_supervisor: sup_name, handler_registry: reg_name}
+        {Listener,
+         port: 0, reply_to_sender: true, handler_supervisor: sup_name, handler_registry: reg_name}
       )
 
     http =

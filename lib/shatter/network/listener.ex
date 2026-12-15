@@ -1,5 +1,15 @@
 defmodule Shatter.Network.Listener do
-  @moduledoc false
+  @moduledoc """
+  Receives DHCP packets on the UDP socket and routes each to a
+  `Shatter.Network.RequestHandler`: an exchange in progress, or a new handler.
+
+  Options: `:port`, `:handler_supervisor`, `:handler_registry`,
+  `:handler_timeout`, `:server_ip`, and `:reply_to_sender`, which makes
+  handlers send every reply back to the address and port the request came
+  from instead of where RFC 2131 §4.1 says (`Shatter.DHCP.Reply.destination/2`).
+  The test suite uses it to receive replies on a loopback socket; it is off by
+  default and not configurable at runtime.
+  """
 
   use GenServer
 
@@ -18,10 +28,11 @@ defmodule Shatter.Network.Listener do
     {handler_reg, opts} = Keyword.pop(opts, :handler_registry, HandlerRegistry)
     {handler_timeout, opts} = Keyword.pop(opts, :handler_timeout, nil)
     {server_ip, opts} = Keyword.pop(opts, :server_ip, nil)
+    {reply_to_sender, opts} = Keyword.pop(opts, :reply_to_sender, false)
 
     GenServer.start_link(
       __MODULE__,
-      {port, handler_sup, handler_reg, handler_timeout, server_ip},
+      {port, handler_sup, handler_reg, handler_timeout, server_ip, reply_to_sender},
       opts
     )
   end
@@ -30,7 +41,7 @@ defmodule Shatter.Network.Listener do
   def port(server), do: GenServer.call(server, :port)
 
   @impl true
-  def init({port, handler_sup, handler_reg, handler_timeout, server_ip}) do
+  def init({port, handler_sup, handler_reg, handler_timeout, server_ip, reply_to_sender}) do
     case :gen_udp.open(port, [:binary, active: :once, broadcast: true, reuseaddr: true]) do
       {:ok, socket} ->
         {:ok, actual_port} = :inet.port(socket)
@@ -42,7 +53,8 @@ defmodule Shatter.Network.Listener do
            handler_supervisor: handler_sup,
            handler_registry: handler_reg,
            handler_timeout: handler_timeout,
-           server_ip: server_ip || compute_server_ip()
+           server_ip: server_ip || compute_server_ip(),
+           reply_to_sender: reply_to_sender
          }}
 
       {:error, :eacces} ->
@@ -92,19 +104,15 @@ defmodule Shatter.Network.Listener do
   # REQUEST only if it carries the exchange's xid. Anything else a server acts
   # on — DISCOVER, REQUEST (renewal, reboot, or for a superseded exchange),
   # DECLINE, RELEASE, INFORM — gets a handler of its own.
-  @exchange_types [1, 3]
-  @handled_types [1, 3, 4, 7, 8]
-
   defp dispatch(packet, client, state) do
-    type = message_type(packet)
+    type = Packet.message_type(packet)
     xid = packet.xid
 
-    case type in @exchange_types and
+    case type in RequestHandler.exchange_types() and
            Registry.lookup(state.handler_registry, RequestHandler.key(packet)) do
-      [{pid, _}] when type == 1 -> GenServer.cast(pid, {:discover, packet})
-      [{pid, ^xid}] when type == 3 -> GenServer.cast(pid, {:request, packet})
-      _ when type in @handled_types -> start_handler(packet, client, state)
-      _ -> :ok
+      [{pid, _}] when type == :discover -> RequestHandler.route(pid, packet)
+      [{pid, ^xid}] when type == :request -> RequestHandler.route(pid, packet)
+      _ -> if type in RequestHandler.handled_types(), do: start_handler(packet, client, state)
     end
   end
 
@@ -115,7 +123,8 @@ defmodule Shatter.Network.Listener do
         client: client,
         packet: packet,
         handler_registry: state.handler_registry,
-        server_ip: state.server_ip
+        server_ip: state.server_ip,
+        reply_to_sender: state.reply_to_sender
       ] ++
         if state.handler_timeout, do: [timeout: state.handler_timeout], else: []
 
@@ -130,13 +139,6 @@ defmodule Shatter.Network.Listener do
         Logger.warning(
           "DHCP listener: failed to start handler for xid #{packet.xid}: #{inspect(reason)}"
         )
-    end
-  end
-
-  defp message_type(%{options: options}) do
-    case List.keyfind(options, 53, 0) do
-      {53, type} -> type
-      nil -> nil
     end
   end
 

@@ -26,6 +26,13 @@ defmodule Shatter.Network.RequestHandler do
   waiting (SELECTING after the exchange ended), and the newest exchange keeps
   the client.
 
+  The listener hands a packet to an exchange with `route/2`, a plain message
+  (`{:discover, packet}` or `{:request, packet}`). When the exchange ends, the
+  handler unregisters and then drains those messages from its mailbox, so a
+  packet routed here just before that is not lost: a DISCOVER starts the
+  client's next exchange in this process, a REQUEST is answered as one with
+  no exchange waiting.
+
   Running several exchanges for one client side by side would only make them
   contend for the same lease record. Allocations for one client on different
   nodes (every node answers a broadcast DISCOVER) are serialised by the
@@ -43,14 +50,32 @@ defmodule Shatter.Network.RequestHandler do
   @default_timeout 30_000
   @zero {0, 0, 0, 0}
 
-  @discover 1
-  @request 3
-  @decline 4
-  @release 7
-  @inform 8
+  # Message types that go to a client's exchange when it has one, and all
+  # message types a handler acts on.
+  @exchange_types [:discover, :request]
+  @handled_types [:discover, :request, :decline, :release, :inform]
 
   def start_link(opts) do
     GenServer.start_link(__MODULE__, opts)
+  end
+
+  @doc "Message types the listener routes to a client's exchange in progress."
+  @spec exchange_types() :: [Packet.message_type()]
+  def exchange_types, do: @exchange_types
+
+  @doc "Message types a handler acts on; the listener drops the rest."
+  @spec handled_types() :: [Packet.message_type()]
+  def handled_types, do: @handled_types
+
+  @doc """
+  Hands a DISCOVER or REQUEST to the exchange in progress in `pid`.
+  """
+  @spec route(pid(), map()) :: :ok
+  def route(pid, packet) do
+    type = Packet.message_type(packet)
+    true = type in @exchange_types
+    send(pid, {type, packet})
+    :ok
   end
 
   @doc """
@@ -79,15 +104,17 @@ defmodule Shatter.Network.RequestHandler do
           :timeout,
           Application.get_env(:shatter, :dhcp_handler_timeout, @default_timeout)
         ),
-      server_ip: Keyword.get(opts, :server_ip, @zero)
+      server_ip: Keyword.get(opts, :server_ip, @zero),
+      reply_to_sender: Keyword.get(opts, :reply_to_sender, false)
     }
 
     # Every log line of this exchange carries the client's MAC and this node;
     # `ip` is added once the address is known (see put_ip/1).
     Logger.metadata(mac: Telemetry.format_mac(trim_chaddr(packet)), node: node())
-    Logger.debug("DHCP: #{type_name(message_type(packet))} received, xid #{packet.xid}")
+    type = Packet.message_type(packet)
+    Logger.debug("DHCP: #{type_name(type)} received, xid #{packet.xid}")
 
-    if message_type(packet) != @discover do
+    if type != :discover do
       {:ok, state, {:continue, :one_shot}}
     else
       case Registry.register(handler_registry, key(packet), packet.xid) do
@@ -97,7 +124,7 @@ defmodule Shatter.Network.RequestHandler do
         # The client has an exchange already (the listener raced it): that
         # exchange takes this DISCOVER.
         {:error, {:already_registered, pid}} ->
-          GenServer.cast(pid, {:discover, packet})
+          route(pid, packet)
           :ignore
       end
     end
@@ -137,13 +164,13 @@ defmodule Shatter.Network.RequestHandler do
   end
 
   def handle_continue(:one_shot, state) do
-    handle_message(message_type(state.packet), state.packet, state)
+    handle_message(Packet.message_type(state.packet), state.packet, state)
     {:stop, :normal, state}
   end
 
   # A retransmitted DISCOVER means the client never saw our OFFER: send it again.
   @impl true
-  def handle_cast({:discover, %{xid: xid} = discover}, %{packet: %{xid: xid}} = state) do
+  def handle_info({:discover, %{xid: xid} = discover}, %{packet: %{xid: xid}} = state) do
     send_reply(state, discover, state.offer)
     Logger.debug("DHCP: DISCOVER retransmitted, OFFER resent")
     {:noreply, state, state.timeout}
@@ -153,7 +180,7 @@ defmodule Shatter.Network.RequestHandler do
   # supersedes this one, in this process: the current offer is not withdrawn,
   # since allocating again finds it as the client's active lease and offers it
   # again. From now on the listener routes only the new xid's REQUEST here.
-  def handle_cast({:discover, discover}, state) do
+  def handle_info({:discover, discover}, state) do
     Logger.debug(
       "DHCP: DISCOVER with new xid #{discover.xid}; exchange for xid #{state.packet.xid} superseded"
     )
@@ -165,14 +192,14 @@ defmodule Shatter.Network.RequestHandler do
   # A REQUEST for a superseded exchange, sent here before the listener saw the
   # new xid: answered as a REQUEST with no exchange waiting would be. This
   # exchange goes on.
-  def handle_cast({:request, %{xid: xid} = request}, %{packet: %{xid: current}} = state)
+  def handle_info({:request, %{xid: xid} = request}, %{packet: %{xid: current}} = state)
       when xid != current do
-    handle_message(@request, request, state)
+    handle_message(:request, request, state)
     {:noreply, state, state.timeout}
   end
 
   # SELECTING: the REQUEST that answers our OFFER.
-  def handle_cast({:request, request}, state) do
+  def handle_info({:request, request}, state) do
     cond do
       not addressed_to_us?(request, state.server_ip) ->
         # The client accepted another server's offer: ours is declined
@@ -202,7 +229,6 @@ defmodule Shatter.Network.RequestHandler do
     finish(state)
   end
 
-  @impl true
   def handle_info(:timeout, state) do
     Logger.debug("DHCP: no REQUEST within #{state.timeout} ms; exchange ended, offer withdrawn")
     withdraw_offer(state)
@@ -215,7 +241,7 @@ defmodule Shatter.Network.RequestHandler do
 
   # A REQUEST with no exchange waiting for it. RFC 2131 §4.3.2 tells the client
   # states apart by option 54 (server id), option 50 (requested IP) and ciaddr.
-  defp handle_message(@request, request, state) do
+  defp handle_message(:request, request, state) do
     server_id = ip_option(request, 54)
     requested = ip_option(request, 50)
 
@@ -244,7 +270,7 @@ defmodule Shatter.Network.RequestHandler do
 
   # §4.3.3: the client found the address in use; it is held as :declined so it
   # is not offered again for a lease duration (see Shatter.Allocator).
-  defp handle_message(@decline, decline, state) do
+  defp handle_message(:decline, decline, state) do
     mac = trim_chaddr(decline)
 
     with true <- ip_option(decline, 54) in [nil, state.server_ip],
@@ -261,7 +287,7 @@ defmodule Shatter.Network.RequestHandler do
   end
 
   # §4.3.4: the client gives its address back; no reply.
-  defp handle_message(@release, release, state) do
+  defp handle_message(:release, release, state) do
     put_ip(release.ciaddr)
 
     with true <- ip_option(release, 54) == state.server_ip,
@@ -273,7 +299,7 @@ defmodule Shatter.Network.RequestHandler do
   end
 
   # §4.3.5: the client has an address already and wants configuration only.
-  defp handle_message(@inform, inform, state) do
+  defp handle_message(:inform, inform, state) do
     put_ip(inform.ciaddr)
 
     case inform_pool(inform) do
@@ -365,8 +391,8 @@ defmodule Shatter.Network.RequestHandler do
   # ── Helpers ────────────────────────────────────────────────────────────────
 
   # Ends the exchange. It unregisters first, so the listener starts a new
-  # handler for whatever the client sends next, then takes care of what the
-  # listener routed here before that, which would otherwise be lost with the
+  # handler for whatever the client sends next, then drains what the listener
+  # routed here (route/2) before that, which would otherwise be lost with the
   # process: a DISCOVER starts the client's next exchange in this process
   # (e.g. a client that DISCOVERs again right after its ACK), a REQUEST is
   # answered as one with no exchange waiting.
@@ -374,19 +400,19 @@ defmodule Shatter.Network.RequestHandler do
     Registry.unregister(state.registry, key(state.packet))
 
     receive do
-      {:"$gen_cast", {:discover, discover}} ->
+      {:discover, discover} ->
         case Registry.register(state.registry, key(discover), discover.xid) do
           {:ok, _} ->
             {:noreply, %{state | packet: discover, lease: nil, pool: nil, offer: nil},
              {:continue, :send_offer}}
 
           {:error, {:already_registered, pid}} ->
-            GenServer.cast(pid, {:discover, discover})
+            route(pid, discover)
             finish(state)
         end
 
-      {:"$gen_cast", {:request, request}} ->
-        handle_message(@request, request, state)
+      {:request, request} ->
+        handle_message(:request, request, state)
         finish(state)
     after
       0 -> {:stop, :normal, state}
@@ -409,13 +435,6 @@ defmodule Shatter.Network.RequestHandler do
 
   defp requested_ip(request), do: ip_option(request, 50) || request.yiaddr
 
-  defp message_type(%{options: options}) do
-    case List.keyfind(options, 53, 0) do
-      {53, type} -> type
-      nil -> nil
-    end
-  end
-
   # Options 50 and 54 decode to a tuple only when they are 4 bytes long.
   defp ip_option(packet, code) do
     case List.keyfind(packet.options, code, 0) do
@@ -435,18 +454,13 @@ defmodule Shatter.Network.RequestHandler do
     end
   end
 
+  # With :reply_to_sender (a listener option for the test suite) the reply
+  # goes back where the request came from.
   defp send_reply(state, request, reply) do
-    data = Packet.serialize(reply)
+    {ip, port} =
+      if state.reply_to_sender, do: state.client, else: Reply.destination(request, reply)
 
-    case state.client do
-      # Loopback clients (the test suite) get the reply where they sent from.
-      {{127, _, _, _} = ip, port} ->
-        :gen_udp.send(state.socket, ip, port, data)
-
-      _ ->
-        {ip, port} = Reply.destination(request, reply)
-        :gen_udp.send(state.socket, ip, port, data)
-    end
+    :gen_udp.send(state.socket, ip, port, Packet.serialize(reply))
   end
 
   # `hlen` comes off the wire; clamp it so a bogus value can't raise.
@@ -455,10 +469,6 @@ defmodule Shatter.Network.RequestHandler do
 
   defp put_ip({_, _, _, _} = ip), do: Logger.metadata(ip: to_string(:inet.ntoa(ip)))
 
-  defp type_name(@discover), do: "DISCOVER"
-  defp type_name(@request), do: "REQUEST"
-  defp type_name(@decline), do: "DECLINE"
-  defp type_name(@release), do: "RELEASE"
-  defp type_name(@inform), do: "INFORM"
-  defp type_name(type), do: "message type #{inspect(type)}"
+  defp type_name(nil), do: "message without a known type"
+  defp type_name(type), do: type |> Atom.to_string() |> String.upcase()
 end

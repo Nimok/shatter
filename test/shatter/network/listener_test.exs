@@ -30,7 +30,12 @@ defmodule Shatter.Network.ListenerTest do
   end
 
   defp start_listener(ctx, opts \\ []) do
-    opts = Keyword.merge([port: 0, handler_supervisor: ctx.sup, handler_registry: ctx.reg], opts)
+    opts =
+      Keyword.merge(
+        [port: 0, reply_to_sender: true, handler_supervisor: ctx.sup, handler_registry: ctx.reg],
+        opts
+      )
+
     pid = start_supervised!({Listener, opts})
     port = Listener.port(pid)
     {pid, port}
