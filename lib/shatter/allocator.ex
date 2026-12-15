@@ -247,32 +247,28 @@ defmodule Shatter.Allocator do
       now = DateTime.utc_now()
       ensure_pool!(pool)
 
-      case read(ip) do
-        %Lease{mac: ^mac, state: state} = own when state != :declined ->
-          write(bound(own, pool, opts, now))
-
-        %Lease{} = other ->
-          cond do
-            held?(other, now) ->
-              :mnesia.abort(:taken)
-
-            own_record_required? ->
-              :mnesia.abort(:not_found)
-
-            true ->
-              write(
-                bound(%Lease{ip: ip, mac: mac, expires_at: now, state: :bound}, pool, opts, now)
-              )
-          end
-
-        nil when own_record_required? ->
-          :mnesia.abort(:not_found)
-
-        nil ->
-          write(bound(%Lease{ip: ip, mac: mac, expires_at: now, state: :bound}, pool, opts, now))
+      case claimable(read(ip), ip, mac, own_record_required?, now) do
+        {:ok, lease} -> write(bound(lease, pool, opts, now))
+        {:error, reason} -> :mnesia.abort(reason)
       end
     end)
   end
+
+  # The record a claim binds: the client's own, or a new one where the address
+  # has no record or one that holds nothing, unless the client's own record is
+  # required. A record that holds the address for someone else is :taken.
+  defp claimable(%Lease{mac: mac, state: state} = own, _ip, mac, _own_required?, _now)
+       when state != :declined,
+       do: {:ok, own}
+
+  defp claimable(%Lease{} = other, ip, mac, own_required?, now) do
+    if held?(other, now), do: {:error, :taken}, else: claimable(nil, ip, mac, own_required?, now)
+  end
+
+  defp claimable(nil, _ip, _mac, true, _now), do: {:error, :not_found}
+
+  defp claimable(nil, ip, mac, false, now),
+    do: {:ok, %Lease{ip: ip, mac: mac, expires_at: now, state: :bound}}
 
   # The lease runs from the ACK: option 51 promises the client a full
   # lease_duration_seconds from now. Client details only overwrite when sent.
@@ -317,12 +313,15 @@ defmodule Shatter.Allocator do
     |> Enum.map(&Records.to_lease/1)
     |> Enum.filter(&(Lease.active?(&1, now) and Pool.contains?(pool, &1.ip)))
     |> Enum.sort_by(& &1.expires_at, {:desc, DateTime})
-    |> Enum.find_value(:error, fn %Lease{ip: ip} ->
-      case read(ip, :write) do
-        %Lease{mac: ^mac} = lease -> if Lease.active?(lease, now), do: {:ok, lease}
-        _ -> nil
-      end
-    end)
+    |> Enum.find_value(:error, &still_active(&1.ip, mac, now))
+  end
+
+  # The record at `ip`, read under its write lock, if it is still `mac`'s active lease.
+  defp still_active(ip, mac, now) do
+    case read(ip, :write) do
+      %Lease{mac: ^mac} = lease -> if Lease.active?(lease, now), do: {:ok, lease}
+      _ -> nil
+    end
   end
 
   defp requested_free_ip(_pool, nil, _now), do: nil
