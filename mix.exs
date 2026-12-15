@@ -10,7 +10,12 @@ defmodule Shatter.MixProject do
       elixirc_paths: elixirc_paths(Mix.env()),
       deps: deps(),
       config_path: "config/config.exs",
-      releases: [shatter: [include_executables_for: [:unix]]]
+      releases: [shatter: [include_executables_for: [:unix]]],
+      dialyzer: [
+        plt_add_apps: [:mnesia, :mix],
+        plt_local_path: "priv/plts",
+        plt_core_path: "priv/plts"
+      ]
     ]
   end
 
@@ -33,7 +38,9 @@ defmodule Shatter.MixProject do
       {:bandit, "~> 1.0"},
       {:plug, "~> 1.16"},
       {:jason, "~> 1.4"},
-      {:telemetry, "~> 1.0"}
+      {:telemetry, "~> 1.0"},
+      {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
+      {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false}
     ]
   end
 end
