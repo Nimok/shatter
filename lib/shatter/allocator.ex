@@ -33,15 +33,24 @@ defmodule Shatter.Allocator do
 
   ## One client, one address
 
-  `allocate/3` first takes a cluster-wide lock on the client's MAC (a Mnesia
-  global lock on every node holding a `:leases` replica), so allocations for
-  one MAC run one after another, on one node or on several. Every node answers
-  a broadcast DISCOVER, and without the lock two nodes could each find no
-  lease for the client and offer it different addresses. With it, a client is
-  never offered two addresses and never has two lease records. Allocations
-  for different MACs do not contend on it.
+  Every call that gives a client an address (`allocate/3`, `bind/4`,
+  `renew/4`) first takes a cluster-wide lock on the client's MAC (a Mnesia
+  global lock on every node holding a `:leases` replica), so they run one
+  after another for one MAC, on one node or on several. Every node answers a
+  broadcast DISCOVER, and without the lock two nodes could each find no lease
+  for the client and offer it different addresses. Calls for different MACs
+  do not contend on it. The lock always comes before any record lock.
 
-  Under that lock the client's lease is looked up with a dirty read of the
+  A REQUEST binds the address it names, which need not be the one a DISCOVER
+  just offered: an INIT-REBOOT client asks for its old address, and may send
+  a DISCOVER at the same time. So `bind/4` and `renew/4` also drop the
+  client's other active records in the pool. With the lock, whichever of the
+  two runs second sees what the first wrote: either the allocation finds the
+  bound lease and offers it, or the claim finds the offer and drops it. So a
+  client is never offered two addresses and never has two active lease
+  records in a pool.
+
+  Under that lock the client's leases are looked up with a dirty read of the
   `mac` index, which takes no lock: a transactional index read would lock the
   whole table against every other allocation in flight. The dirty read only
   names candidates. Each is read again under its record's write lock, and
@@ -115,6 +124,9 @@ defmodule Shatter.Allocator do
   MAC's, absent, or holds nothing; `{:error, :taken}` when it holds the address
   for another MAC, or the address is declined — e.g. the offer expired and the
   address went to someone else before this REQUEST arrived.
+
+  The MAC's other active records in the pool are dropped: the client has one
+  address there, the one it is bound to (see "One client, one address").
   """
   @spec bind(binary(), :inet.ip4_address(), Pool.t(), client_opts()) ::
           {:ok, Lease.t()} | {:error, :taken} | {:error, term()}
@@ -127,7 +139,8 @@ defmodule Shatter.Allocator do
   Like `bind/4`, but the record at `ip` must be this MAC's — active, or lapsed
   and not taken since. `{:error, :taken}` when the address is held for another
   MAC or declined; `{:error, :not_found}` when there is no record of this
-  client on it (RFC 2131 §4.3.2: the server then stays silent).
+  client on it (RFC 2131 §4.3.2: the server then stays silent). Like
+  `bind/4`, it drops the MAC's other active records in the pool.
   """
   @spec renew(binary(), :inet.ip4_address(), Pool.t(), client_opts()) ::
           {:ok, Lease.t()} | {:error, :taken | :not_found} | {:error, term()}
@@ -242,16 +255,36 @@ defmodule Shatter.Allocator do
 
   # ── Private ────────────────────────────────────────────────────────────────
 
+  # Under the per-MAC lock, like allocate/3: the claim and a DISCOVER's
+  # allocation for the same client run one after the other, so whichever runs
+  # second sees what the first wrote. The client's other active records in the
+  # pool are dropped, so the address it is bound to is its only one there.
   defp claim(mac, ip, pool, opts, own_record_required?) do
     transaction(fn ->
       now = DateTime.utc_now()
       ensure_pool!(pool)
+      lock_mac(mac)
 
       case claimable(read(ip), ip, mac, own_record_required?, now) do
-        {:ok, lease} -> write(bound(lease, pool, opts, now))
-        {:error, reason} -> :mnesia.abort(reason)
+        {:ok, lease} ->
+          drop_other_leases(mac, ip, pool, now)
+          write(bound(lease, pool, opts, now))
+
+        {:error, reason} ->
+          :mnesia.abort(reason)
       end
     end)
+  end
+
+  # The MAC's active records in `pool` other than the one at `ip`: an offer a
+  # DISCOVER made just before this REQUEST, or the lease an INIT-REBOOT client
+  # asking for its old address has stopped using. Each is deleted only if,
+  # read again under its write lock, it is still this MAC's and active.
+  defp drop_other_leases(mac, ip, pool, now) do
+    for %Lease{ip: other} <- active_candidates(mac, pool, now),
+        other != ip,
+        still_active(other, mac, now),
+        do: :mnesia.delete({:leases, other})
   end
 
   # The record a claim binds: the client's own, or a new one where the address
@@ -283,13 +316,14 @@ defmodule Shatter.Allocator do
     }
   end
 
-  # Serialises allocations for one MAC across the cluster: every node answers
-  # a broadcast DISCOVER, and they must all offer the client the same address
-  # rather than each write a record of its own. The lock is taken on every node
-  # that holds a `:leases` replica, and Mnesia releases it on a node only once
-  # that node has applied the commit, so the holder sees what the previous
-  # holder wrote and `find_active_lease/3` can read the mac index dirty.
-  # Different MACs never contend. It is not the majority check: the record
+  # Serialises allocations and claims for one MAC across the cluster: every
+  # node answers a broadcast DISCOVER, and they must all offer the client the
+  # same address rather than each write a record of its own; and a REQUEST
+  # racing a DISCOVER must see its offer, to drop it. The lock is taken on
+  # every node that holds a `:leases` replica, and Mnesia releases it on a node
+  # only once that node has applied the commit, so the holder sees what the
+  # previous holder wrote and `active_candidates/3` can read the mac index
+  # dirty. Different MACs never contend. It is not the majority check: the record
   # write locks that follow are.
   defp lock_mac(mac),
     do:
@@ -309,11 +343,19 @@ defmodule Shatter.Allocator do
   # partition offer nothing at all, not even a client's existing lease: Mnesia
   # checks majority on write locks.
   defp find_active_lease(mac, %Pool{} = pool, now) do
+    mac
+    |> active_candidates(pool, now)
+    |> Enum.sort_by(& &1.expires_at, {:desc, DateTime})
+    |> Enum.find_value(:error, &still_active(&1.ip, mac, now))
+  end
+
+  # The MAC's active leases in `pool` by a dirty read of the mac index: only
+  # candidates, to be read again under their record locks. Call it under
+  # `lock_mac/1`, so it sees what the lock's previous holder wrote.
+  defp active_candidates(mac, %Pool{} = pool, now) do
     :mnesia.dirty_index_read(:leases, mac, :mac)
     |> Enum.map(&Records.to_lease/1)
     |> Enum.filter(&(Lease.active?(&1, now) and Pool.contains?(pool, &1.ip)))
-    |> Enum.sort_by(& &1.expires_at, {:desc, DateTime})
-    |> Enum.find_value(:error, &still_active(&1.ip, mac, now))
   end
 
   # The record at `ip`, read under its write lock, if it is still `mac`'s active lease.

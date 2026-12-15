@@ -39,7 +39,7 @@ Shatter.Application
 |----------------|-----------------|
 | DISCOVER | OFFER: the client's active lease in the pool, else the requested IP (option 50) if it is in the pool and free, else the first free address. Never a NAK (RFC 2131 forbids one in reply to DISCOVER) |
 | REQUEST, SELECTING (option 54) | Another server's ID: silent. Ours: ACK if the address is still this client's or free, NAK if someone else took it meanwhile |
-| REQUEST, INIT-REBOOT (option 50, no 54) | ACK if the address is this client's lease (active, or lapsed and not reused); NAK if it is outside the client's network or held by another client; silent if we have no record of the client |
+| REQUEST, INIT-REBOOT (option 50, no 54) | ACK if the address is this client's lease (active, or lapsed and not reused), dropping any other offer or lease of the client in the pool (a DISCOVER it sent at the same time, say); NAK if it is outside the client's network or held by another client; silent if we have no record of the client |
 | REQUEST, RENEWING / REBINDING (ciaddr set) | ACK and restart the lease clock if the lease on ciaddr is this client's; NAK if another client holds it; silent if we have no record |
 | RELEASE | The client's lease is marked `expired`; the address is free at once. No reply |
 | DECLINE | The address is held as `declined` (for no one) for one lease duration of its pool, so it is not handed out. No reply |
