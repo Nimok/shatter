@@ -12,6 +12,8 @@ defmodule Shatter.Test.Peer do
   `Shatter.Test.OnPeer`.
   """
 
+  alias Shatter.Test.Wait
+
   @cookie ~c"shatter_cluster_test"
 
   defstruct [:pid, :node, :dir]
@@ -59,13 +61,14 @@ defmodule Shatter.Test.Peer do
 
   @doc "Polls `fun` (a 0-arity closure run on the test node) until it returns a truthy value."
   def eventually(fun, timeout \\ 20_000, interval \\ 100),
-    do: Shatter.Test.Wait.eventually(fun, timeout, interval)
+    do: Wait.eventually(fun, timeout, interval)
 end
 
 defmodule Shatter.Test.OnPeer do
   @moduledoc "Functions the multi-node tests run on a peer (see `Shatter.Test.Peer`)."
 
   alias Shatter.{Allocator, Pool, Store}
+  alias Shatter.API.Router
 
   @pool %Pool{
     id: :cluster_test_pool,
@@ -139,7 +142,7 @@ defmodule Shatter.Test.OnPeer do
 
   @doc "`GET /status` through the router on this node: `{http_status, decoded_body}`."
   def get_status do
-    conn = Plug.Test.conn(:get, "/status") |> Shatter.API.Router.call(Shatter.API.Router.init([]))
+    conn = Plug.Test.conn(:get, "/status") |> Router.call(Router.init([]))
     {conn.status, Jason.decode!(conn.resp_body)}
   end
 

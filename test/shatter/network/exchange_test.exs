@@ -8,8 +8,8 @@ defmodule Shatter.Network.ExchangeTest do
 
   import Shatter.Test.Wait, only: [await_exit: 2, eventually: 1]
 
-  alias Shatter.Network.{HandlerSupervisor, Listener}
   alias Shatter.{DHCP.Packet, Lease, Pool, Store}
+  alias Shatter.Network.{HandlerSupervisor, Listener}
 
   @server_ip {10, 0, 0, 2}
   @timeout 600

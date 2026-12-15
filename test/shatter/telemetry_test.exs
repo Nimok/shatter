@@ -9,9 +9,9 @@ defmodule Shatter.TelemetryTest do
   import ExUnit.CaptureLog
   import Shatter.Test.Wait, only: [await_exit: 1]
 
+  alias Shatter.{Allocator, DHCP.Packet, Lease, LeaseReaper, Pool, Store}
   alias Shatter.Cluster.NodeMonitor
   alias Shatter.Network.{HandlerSupervisor, Listener}
-  alias Shatter.{Allocator, DHCP.Packet, Lease, LeaseReaper, Pool, Store}
 
   @mac <<0x7E, 0x1E, 0x00, 0x00, 0x00, 0x01>>
   @other_mac <<0x7E, 0x1E, 0x00, 0x00, 0x00, 0x02>>

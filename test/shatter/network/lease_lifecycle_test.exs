@@ -10,8 +10,8 @@ defmodule Shatter.Network.LeaseLifecycleTest do
   import ExUnit.CaptureLog
   import Shatter.Test.Wait, only: [await_handlers: 2]
 
-  alias Shatter.Network.{HandlerSupervisor, Listener}
   alias Shatter.{DHCP.Packet, Lease, Pool, Store}
+  alias Shatter.Network.{HandlerSupervisor, Listener}
 
   @server_ip {10, 0, 0, 2}
   @other_server {10, 0, 0, 99}
