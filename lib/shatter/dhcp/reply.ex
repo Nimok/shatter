@@ -2,6 +2,12 @@ defmodule Shatter.DHCP.Reply do
   @moduledoc """
   Builds server replies (as `Shatter.DHCP.Packet` maps) to a client message,
   and works out where each one is sent (RFC 2131 §4.1).
+
+  Every reply echoes the client identifier (option 61, RFC 6842 §3) and the
+  relay agent information (option 82, RFC 3046 §2.2) of the message it
+  answers, when that message has them. Option 82 is copied unchanged, as the
+  raw binary `Shatter.DHCP.Options` parses it to, and is the reply's last
+  option before End.
   """
 
   import Bitwise, only: [|||: 2]
@@ -15,9 +21,18 @@ defmodule Shatter.DHCP.Reply do
   @zero {0, 0, 0, 0}
   @broadcast {255, 255, 255, 255}
 
+  # Copied from the client's message into the reply, in this order, at the
+  # end: client identifier (RFC 6842 §3), then relay agent information
+  # (RFC 3046 §2.2), which SHOULD be the last option.
+  @echoed [61, 82]
+
   @spec offer(map(), Lease.t(), Pool.t(), :inet.ip4_address()) :: map()
   def offer(request, %Lease{} = lease, %Pool{} = pool, server_ip) do
-    %{base(request) | yiaddr: lease.ip, options: [{53, @offer} | lease_options(pool, server_ip)]}
+    %{
+      base(request)
+      | yiaddr: lease.ip,
+        options: [{53, @offer} | lease_options(pool, server_ip)] ++ echoed(request)
+    }
   end
 
   @doc "ACK granting `lease`; ciaddr is echoed (non-zero for RENEWING / REBINDING)."
@@ -27,7 +42,7 @@ defmodule Shatter.DHCP.Reply do
       base(request)
       | ciaddr: request.ciaddr,
         yiaddr: lease.ip,
-        options: [{53, @ack} | lease_options(pool, server_ip)]
+        options: [{53, @ack} | lease_options(pool, server_ip)] ++ echoed(request)
     }
   end
 
@@ -37,7 +52,7 @@ defmodule Shatter.DHCP.Reply do
     %{
       base(request)
       | ciaddr: request.ciaddr,
-        options: [{53, @ack} | config_options(pool)] ++ [{54, server_ip}]
+        options: [{53, @ack} | config_options(pool)] ++ [{54, server_ip} | echoed(request)]
     }
   end
 
@@ -46,7 +61,7 @@ defmodule Shatter.DHCP.Reply do
   @spec nak(map(), :inet.ip4_address()) :: map()
   def nak(request, server_ip) do
     flags = if request.giaddr == @zero, do: request.flags, else: request.flags ||| @broadcast_flag
-    %{base(request) | flags: flags, options: [{53, @nak}, {54, server_ip}]}
+    %{base(request) | flags: flags, options: [{53, @nak}, {54, server_ip} | echoed(request)]}
   end
 
   @doc """
@@ -91,6 +106,12 @@ defmodule Shatter.DHCP.Reply do
       file: "",
       options: []
     }
+  end
+
+  # The options in @echoed that the client sent, copied unchanged and in
+  # that order, to go at the end of the reply.
+  defp echoed(request) do
+    @echoed |> Enum.map(&List.keyfind(request.options, &1, 0)) |> Enum.reject(&is_nil/1)
   end
 
   defp lease_options(pool, server_ip),

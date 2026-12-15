@@ -83,7 +83,7 @@ def parse(data):
     addrs = [socket.inet_ntoa(data[i:i + 4]) for i in (12, 16, 20, 24)]
     if data[236:240] != MAGIC:
         return None, ["bad magic cookie"]
-    opts, i, ended = {}, 240, False
+    opts, order, i, ended = {}, [], 240, False
     while i < len(data):
         c = data[i]
         if c == 255:
@@ -96,6 +96,7 @@ def parse(data):
             problems.append(f"option {c} overruns the packet")
             break
         opts[c] = data[i + 2:i + 2 + data[i + 1]]
+        order.append(c)
         i += 2 + data[i + 1]
     if not ended:
         problems.append("no END option")
@@ -116,7 +117,8 @@ def parse(data):
             if code not in opts or len(opts[code]) % 4:
                 problems.append(f"option {code} missing or not a multiple of 4")
     return dict(op=op, xid=xid, flags=flags, ciaddr=addrs[0], yiaddr=addrs[1], siaddr=addrs[2],
-                giaddr=addrs[3], chaddr=data[28:44], opts=opts, type=mtype, size=len(data)), problems
+                giaddr=addrs[3], chaddr=data[28:44], opts=opts, order=order, type=mtype,
+                size=len(data)), problems
 
 
 wire_problems = set()
@@ -331,6 +333,56 @@ def s_relay():
           nak and nak[0]["type"] == NAK and nak[0]["flags"] & 0x8000, hex(nak[0]["flags"]) if nak else "no reply")
 
 
+def nak_then_ack(send, sock, mac, extra, **kw):
+    """DISCOVER, REQUEST for an address we weren't offered (NAK), DISCOVER again, REQUEST
+    for the offer (ACK). extra(step) gives the options to add to each message. Returns
+    (reply name expected, options sent, reply or None) for each step."""
+    out, xid, offered = [], nx(), "0.0.0.0"
+    for mtype, want, req in ((DISCOVER, "OFFER", None), (REQUEST, "NAK", f"{NET}.250"),
+                             (DISCOVER, "OFFER", None), (REQUEST, "ACK", "offered")):
+        if mtype == DISCOVER:
+            xid = nx()
+        sent = extra(want)
+        opts = sent if req is None else [(50, ip(offered if req == "offered" else req)), (54, ip(SERVER))] + sent
+        send(build(mtype, mac, xid, opts=opts, **kw))
+        r = collect(sock, xid, mac)
+        r = r[0] if r else None
+        if mtype == DISCOVER and r:
+            offered = r["yiaddr"]
+        out.append((want, sent, r))
+    return out
+
+
+def echo_detail(r):
+    if r is None:
+        return "no reply"
+    return f"got {NAMES.get(r['type'], r['type'])}, options {r['order']}"
+
+
+def s_client_id():
+    # RFC 6842 §3: the server MUST echo option 61 in OFFER, ACK and NAK.
+    mac = rmac()
+    cid = b"\x00probe-" + os.urandom(4).hex().encode()  # type 0: not derived from chaddr
+    for want, sent, r in nak_then_ack(bcast, client, mac, lambda _: [(61, cid)]):
+        check(f"Client identifier (61) echoed unchanged in the {want}",
+              r is not None and NAMES.get(r["type"]) == want and r["opts"].get(61) == cid, echo_detail(r))
+
+
+def s_relay_agent_info():
+    # RFC 3046 §2.2: echo option 82 unchanged in every reply, as the last option. Each message
+    # carries a different circuit ID, so a reply must copy the one from the message it answers.
+    mac, remote_id = rmac(), os.urandom(6)
+
+    def agent_info(step):
+        circuit = f"probe/{step}".encode()
+        return [(82, bytes([1, len(circuit)]) + circuit + bytes([2, len(remote_id)]) + remote_id)]
+
+    for want, sent, r in nak_then_ack(via_relay, relay, mac, agent_info, giaddr=ME, hops=1):
+        check(f"Relay agent information (82) echoed unchanged, last, in the relayed {want}",
+              r is not None and NAMES.get(r["type"]) == want and r["opts"].get(82) == sent[0][1]
+              and r["order"][-1] == 82, echo_detail(r))
+
+
 def s_moving_client():
     mac = rmac()
     _, _, ack = dora(mac)
@@ -517,7 +569,8 @@ def s_no_double_binding():
 
 # s_renew_rebind goes first: it needs ME, the pool's last address, still free.
 for scenario in (s_renew_rebind, s_basic, s_retransmit, s_shared_xid, s_rediscover_while_bound, s_other_server, s_nak,
-                 s_malformed, s_relay, s_moving_client, s_init_reboot, s_release, s_decline, s_inform,
+                 s_malformed, s_relay, s_moving_client, s_client_id, s_relay_agent_info, s_init_reboot, s_release,
+                 s_decline, s_inform,
                  s_exhaustion_expiry_and_extension, s_no_double_binding):
     try:
         scenario()

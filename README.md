@@ -45,7 +45,7 @@ Shatter.Application
 | DECLINE | The address is held as `declined` (for no one) for one lease duration of its pool, so it is not handed out. No reply |
 | INFORM | ACK with mask, router and DNS only: yiaddr 0, no lease time |
 
-Replies go to the relay (`giaddr:67`) when there is one; otherwise a NAK is broadcast, a client with an address (`ciaddr`) gets unicast to `ciaddr:68`, and anything else is broadcast. Hostname (option 12) and client identifier (option 61) are recorded on the lease.
+Replies go to the relay (`giaddr:67`) when there is one; otherwise a NAK is broadcast, a client with an address (`ciaddr`) gets unicast to `ciaddr:68`, and anything else is broadcast. Hostname (option 12) and client identifier (option 61) are recorded on the lease. Every reply (OFFER, ACK, NAK) carries the client identifier back unchanged when the client sent one (RFC 6842). A reply also carries back the relay agent information (option 82) of the message it answers, unchanged and as its last option (RFC 3046).
 
 ## Running
 
@@ -236,7 +236,7 @@ KEEP=1 e2e/run.sh     # leave the server container running afterwards to inspect
 | busybox `udhcpc` | A full DISCOVER/OFFER/REQUEST/ACK cycle, and the mask, router, DNS, lease time and server ID it receives |
 | nmap `broadcast-dhcp-discover` | That a second, independent parser decodes the OFFER |
 | busybox `udhcpc`, 70 s | That a real client keeps its lease across several lease periods by renewing it, and never loses it |
-| `e2e/probe.py` | Wire format and edge cases, using a client with its own encoder and strict parser: resent DISCOVERs, shared `xid`s, re-DISCOVER while bound, another server's ID, NAK, malformed packets, relay (`giaddr`), a client moving subnet, RENEWING / REBINDING / INIT-REBOOT, RELEASE, DECLINE, INFORM and DISCOVER with a requested IP. It also fills the pool, then checks expiry and that an ACK restarts the lease clock. It runs last because it leaves the pool full. The probe container sits on the local pool's last address (`10.77.0.119`) and leases it, so the server's unicast replies to `ciaddr` reach it |
+| `e2e/probe.py` | Wire format and edge cases, using a client with its own encoder and strict parser: resent DISCOVERs, shared `xid`s, re-DISCOVER while bound, another server's ID, NAK, malformed packets, relay (`giaddr`), a client moving subnet, the client identifier (option 61) echoed in OFFER, ACK and NAK, relay agent information (option 82) echoed in a relayed exchange, RENEWING / REBINDING / INIT-REBOOT, RELEASE, DECLINE, INFORM and DISCOVER with a requested IP. It also fills the pool, then checks expiry and that an ACK restarts the lease clock. It runs last because it leaves the pool full. The probe container sits on the local pool's last address (`10.77.0.119`) and leases it, so the server's unicast replies to `ciaddr` reach it |
 
 Afterwards the runner fails if the server log contains any crash report.
 
