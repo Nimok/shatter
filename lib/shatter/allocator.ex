@@ -53,6 +53,15 @@ defmodule Shatter.Allocator do
   client is never offered two addresses and never has two active lease
   records in a pool.
 
+  This is deliberate even when the dropped record is a bound lease: a client
+  bound to Y that INIT-REBOOTs for its lapsed, untaken old address X is
+  granted X, and Y is freed. RFC 2131 does not settle the case. §4.3.2 says
+  to NAK a requested address that is "incorrect", without defining the word,
+  and §4.3.1 prefers giving a client back its previous address when it is
+  free. Granting X disrupts the client least. ISC dhcpd behaves the same way
+  with `one-lease-per-client`, on the same assumption: a client has forgotten
+  every lease its REQUEST does not name.
+
   Under that lock the client's leases are looked up with a dirty read of the
   `mac` index, which takes no lock: a transactional index read would lock the
   whole table against every other allocation in flight. The dirty read only
