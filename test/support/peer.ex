@@ -29,7 +29,13 @@ defmodule Shatter.Test.Peer do
         host: ~c"127.0.0.1",
         longnames: true,
         connection: :standard_io,
-        args: [~c"-setcookie", @cookie, ~c"-kernel", ~c"prevent_overlapping_partitions", ~c"false" | paths]
+        args: [
+          ~c"-setcookie",
+          @cookie,
+          ~c"-kernel",
+          ~c"prevent_overlapping_partitions",
+          ~c"false" | paths
+        ]
       })
 
     peer = %__MODULE__{pid: pid, node: node, dir: dir}
@@ -38,9 +44,11 @@ defmodule Shatter.Test.Peer do
   end
 
   @doc "Starts the Shatter application on `peer` (blocks until its store is ready)."
-  def start_app(peer), do: {:ok, _} = call(peer, Application, :ensure_all_started, [:shatter], 60_000)
+  def start_app(peer),
+    do: {:ok, _} = call(peer, Application, :ensure_all_started, [:shatter], 60_000)
 
-  def call(%__MODULE__{pid: pid}, m, f, a, timeout \\ 30_000), do: :peer.call(pid, m, f, a, timeout)
+  def call(%__MODULE__{pid: pid}, m, f, a, timeout \\ 30_000),
+    do: :peer.call(pid, m, f, a, timeout)
 
   @doc "Stops the peer's VM: to the other nodes it looks like the node went down."
   def stop(%__MODULE__{pid: pid}) do
@@ -59,7 +67,8 @@ defmodule Shatter.Test.Peer do
     case fun.() do
       falsy when falsy in [nil, false] ->
         if System.monotonic_time(:millisecond) > deadline do
-          raise ExUnit.AssertionError, message: "condition not met in time; last value: #{inspect(falsy)}"
+          raise ExUnit.AssertionError,
+            message: "condition not met in time; last value: #{inspect(falsy)}"
         else
           Process.sleep(interval)
           do_eventually(fun, deadline, interval)
@@ -94,7 +103,12 @@ defmodule Shatter.Test.OnPeer do
     Application.put_env(:libcluster, :topologies, [])
     Application.put_env(:shatter, :dhcp_port, 0)
     Application.put_env(:shatter, :http_port, 0)
-    Application.put_env(:shatter, Shatter.Store, formation_window_ms: 1_000, force_load_after_ms: 10_000)
+
+    Application.put_env(:shatter, Shatter.Store,
+      formation_window_ms: 1_000,
+      force_load_after_ms: 10_000
+    )
+
     Application.put_env(:shatter, Shatter.LeaseReaper, interval_ms: :timer.hours(24))
     Application.put_env(:shatter, Shatter.Cluster.Healer, interval_ms: 200)
     Logger.configure(level: :error)

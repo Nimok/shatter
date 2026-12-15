@@ -3,8 +3,25 @@ defmodule Shatter.Pool do
 
   import Bitwise
 
-  @enforce_keys [:id, :range_start, :range_end, :subnet_mask, :gateway, :dns_servers, :lease_duration_seconds]
-  defstruct [:id, :range_start, :range_end, :subnet_mask, :gateway, :dns_servers, :lease_duration_seconds, local: false]
+  @enforce_keys [
+    :id,
+    :range_start,
+    :range_end,
+    :subnet_mask,
+    :gateway,
+    :dns_servers,
+    :lease_duration_seconds
+  ]
+  defstruct [
+    :id,
+    :range_start,
+    :range_end,
+    :subnet_mask,
+    :gateway,
+    :dns_servers,
+    :lease_duration_seconds,
+    local: false
+  ]
 
   @type ip :: {0..255, 0..255, 0..255, 0..255}
   @type t :: %__MODULE__{}
@@ -18,7 +35,8 @@ defmodule Shatter.Pool do
 
   @doc "The number of addresses in the pool's range."
   @spec size(t()) :: pos_integer()
-  def size(%__MODULE__{range_start: start, range_end: stop}), do: ip_to_int(stop) - ip_to_int(start) + 1
+  def size(%__MODULE__{range_start: start, range_end: stop}),
+    do: ip_to_int(stop) - ip_to_int(start) + 1
 
   @doc "The address `offset` places after the start of the range (`0 <= offset < size(pool)`)."
   @spec ip_at(t(), non_neg_integer()) :: ip()

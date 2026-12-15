@@ -49,7 +49,12 @@ defmodule Shatter.API.JSON do
   def ip(ip), do: ip |> :inet.ntoa() |> List.to_string()
 
   defp mac(mac) when is_binary(mac) do
-    mac |> :binary.bin_to_list() |> Enum.map_join(":", &(&1 |> Integer.to_string(16) |> String.pad_leading(2, "0") |> String.downcase()))
+    mac
+    |> :binary.bin_to_list()
+    |> Enum.map_join(
+      ":",
+      &(&1 |> Integer.to_string(16) |> String.pad_leading(2, "0") |> String.downcase())
+    )
   end
 
   defp hex(nil), do: nil

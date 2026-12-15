@@ -21,8 +21,8 @@ defmodule Shatter.API.Router do
   # A pool definition is a few hundred bytes; anything far larger is not one.
   @max_body_bytes 64 * 1024
 
-  plug :match
-  plug :dispatch
+  plug(:match)
+  plug(:dispatch)
 
   post "/pools" do
     with {:ok, params} <- read_json_object(conn),
@@ -30,13 +30,26 @@ defmodule Shatter.API.Router do
          :ok <- Store.insert_new_pool(pool) do
       json(conn, 201, JSON.pool(pool))
     else
-      {:error, :unsupported_media_type} -> error(conn, 415, "content-type must be application/json")
-      {:error, :malformed_json} -> error(conn, 400, "request body is not valid JSON")
-      {:error, :too_large} -> error(conn, 413, "request body is too large")
-      {:error, :not_an_object} -> error(conn, 422, "request body must be a JSON object")
-      {:error, errors} when is_map(errors) -> json(conn, 422, %{error: "invalid pool", details: errors})
-      {:error, {:conflict, message}} -> json(conn, 409, %{error: "pool conflict", details: message})
-      {:error, reason} -> storage_error(conn, reason)
+      {:error, :unsupported_media_type} ->
+        error(conn, 415, "content-type must be application/json")
+
+      {:error, :malformed_json} ->
+        error(conn, 400, "request body is not valid JSON")
+
+      {:error, :too_large} ->
+        error(conn, 413, "request body is too large")
+
+      {:error, :not_an_object} ->
+        error(conn, 422, "request body must be a JSON object")
+
+      {:error, errors} when is_map(errors) ->
+        json(conn, 422, %{error: "invalid pool", details: errors})
+
+      {:error, {:conflict, message}} ->
+        json(conn, 409, %{error: "pool conflict", details: message})
+
+      {:error, reason} ->
+        storage_error(conn, reason)
     end
   end
 
@@ -136,7 +149,11 @@ defmodule Shatter.API.Router do
   defp generate_id, do: :crypto.strong_rand_bytes(8) |> Base.encode16(case: :lower)
 
   defp storage_error(conn, :no_majority) do
-    error(conn, 503, "no majority: this node cannot reach a majority of the cluster, so it accepts no writes")
+    error(
+      conn,
+      503,
+      "no majority: this node cannot reach a majority of the cluster, so it accepts no writes"
+    )
   end
 
   defp storage_error(conn, reason) do
@@ -145,14 +162,18 @@ defmodule Shatter.API.Router do
   end
 
   defp leases_by_node_json(nil), do: nil
-  defp leases_by_node_json(by_node), do: Map.new(by_node, fn {node, count} -> {node_name(node), count} end)
+
+  defp leases_by_node_json(by_node),
+    do: Map.new(by_node, fn {node, count} -> {node_name(node), count} end)
 
   # A lease written without `granted_by_node` (none of Shatter's own writes).
   defp node_name(nil), do: "unknown"
   defp node_name(node), do: Atom.to_string(node)
 
   defp pools_json(nil), do: nil
-  defp pools_json(pools), do: pools |> Enum.map(&%{&1 | id: JSON.id(&1.id)}) |> Enum.sort_by(& &1.id)
+
+  defp pools_json(pools),
+    do: pools |> Enum.map(&%{&1 | id: JSON.id(&1.id)}) |> Enum.sort_by(& &1.id)
 
   defp error(conn, status, message), do: json(conn, status, %{error: message})
 

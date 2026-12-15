@@ -25,12 +25,19 @@ defmodule Shatter.LeaseReaperTest do
   }
 
   defp lease(ip, offset_seconds, state \\ :bound, mac \\ @mac) do
-    %Lease{ip: ip, mac: mac, expires_at: DateTime.add(DateTime.utc_now(), offset_seconds, :second), state: state}
+    %Lease{
+      ip: ip,
+      mac: mac,
+      expires_at: DateTime.add(DateTime.utc_now(), offset_seconds, :second),
+      state: state
+    }
   end
 
   # A test-owned reaper whose timer never fires on its own during the test.
   defp start_reaper(opts \\ []) do
-    start_supervised!({LeaseReaper, Keyword.put_new(opts, :interval_ms, :timer.hours(1))}, id: make_ref())
+    start_supervised!({LeaseReaper, Keyword.put_new(opts, :interval_ms, :timer.hours(1))},
+      id: make_ref()
+    )
   end
 
   test "a lease with a 1-second TTL is gone after a sweep" do
@@ -80,7 +87,9 @@ defmodule Shatter.LeaseReaperTest do
     reaper = start_reaper()
     :ok = Store.insert_pool(@one_ip_pool)
     assert {:ok, original} = Allocator.allocate(@mac, @one_ip_pool)
-    :ok = Store.update_lease(%{original | expires_at: DateTime.add(DateTime.utc_now(), -1, :second)})
+
+    :ok =
+      Store.update_lease(%{original | expires_at: DateTime.add(DateTime.utc_now(), -1, :second)})
 
     assert {:ok, [%Lease{mac: @mac}]} = LeaseReaper.sweep(reaper)
     assert {:error, :not_found} = Store.get_lease_by_ip(original.ip)
@@ -135,7 +144,10 @@ defmodule Shatter.LeaseReaperTest do
 
   test "the application's reaper is alive under LeaseSupervisor" do
     children = Supervisor.which_children(Shatter.LeaseSupervisor)
-    assert [{LeaseReaper, pid, :worker, [LeaseReaper]}] = Enum.filter(children, &match?({LeaseReaper, _, _, _}, &1))
+
+    assert [{LeaseReaper, pid, :worker, [LeaseReaper]}] =
+             Enum.filter(children, &match?({LeaseReaper, _, _, _}, &1))
+
     assert pid == Process.whereis(LeaseReaper)
     assert Process.alive?(pid)
   end

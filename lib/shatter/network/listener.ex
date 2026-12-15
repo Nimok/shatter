@@ -11,12 +11,19 @@ defmodule Shatter.Network.Listener do
   @default_port 67
 
   def start_link(opts) do
-    {port, opts} = Keyword.pop(opts, :port, Application.get_env(:shatter, :dhcp_port, @default_port))
+    {port, opts} =
+      Keyword.pop(opts, :port, Application.get_env(:shatter, :dhcp_port, @default_port))
+
     {handler_sup, opts} = Keyword.pop(opts, :handler_supervisor, HandlerSupervisor)
     {handler_reg, opts} = Keyword.pop(opts, :handler_registry, HandlerRegistry)
     {handler_timeout, opts} = Keyword.pop(opts, :handler_timeout, nil)
     {server_ip, opts} = Keyword.pop(opts, :server_ip, nil)
-    GenServer.start_link(__MODULE__, {port, handler_sup, handler_reg, handler_timeout, server_ip}, opts)
+
+    GenServer.start_link(
+      __MODULE__,
+      {port, handler_sup, handler_reg, handler_timeout, server_ip},
+      opts
+    )
   end
 
   @spec port(GenServer.server()) :: :inet.port_number()
@@ -27,10 +34,22 @@ defmodule Shatter.Network.Listener do
     case :gen_udp.open(port, [:binary, active: :once, broadcast: true, reuseaddr: true]) do
       {:ok, socket} ->
         {:ok, actual_port} = :inet.port(socket)
-        {:ok, %{socket: socket, port: actual_port, handler_supervisor: handler_sup, handler_registry: handler_reg, handler_timeout: handler_timeout, server_ip: server_ip || compute_server_ip()}}
+
+        {:ok,
+         %{
+           socket: socket,
+           port: actual_port,
+           handler_supervisor: handler_sup,
+           handler_registry: handler_reg,
+           handler_timeout: handler_timeout,
+           server_ip: server_ip || compute_server_ip()
+         }}
 
       {:error, :eacces} ->
-        Logger.error("DHCP listener: permission denied on port #{port} — run as root or set config :shatter, :dhcp_port to a port > 1024")
+        Logger.error(
+          "DHCP listener: permission denied on port #{port} — run as root or set config :shatter, :dhcp_port to a port > 1024"
+        )
+
         {:stop, :eacces}
 
       {:error, :eaddrinuse} ->
@@ -38,7 +57,10 @@ defmodule Shatter.Network.Listener do
         {:stop, :eaddrinuse}
 
       {:error, reason} ->
-        Logger.error("DHCP listener: failed to open UDP socket on port #{port}: #{inspect(reason)}")
+        Logger.error(
+          "DHCP listener: failed to open UDP socket on port #{port}: #{inspect(reason)}"
+        )
+
         {:stop, reason}
     end
   end
@@ -77,7 +99,8 @@ defmodule Shatter.Network.Listener do
     type = message_type(packet)
     xid = packet.xid
 
-    case type in @exchange_types and Registry.lookup(state.handler_registry, RequestHandler.key(packet)) do
+    case type in @exchange_types and
+           Registry.lookup(state.handler_registry, RequestHandler.key(packet)) do
       [{pid, _}] when type == 1 -> GenServer.cast(pid, {:discover, packet})
       [{pid, ^xid}] when type == 3 -> GenServer.cast(pid, {:request, packet})
       _ when type in @handled_types -> start_handler(packet, client, state)
@@ -87,14 +110,26 @@ defmodule Shatter.Network.Listener do
 
   defp start_handler(packet, client, state) do
     handler_opts =
-      [socket: state.socket, client: client, packet: packet,
-       handler_registry: state.handler_registry, server_ip: state.server_ip] ++
+      [
+        socket: state.socket,
+        client: client,
+        packet: packet,
+        handler_registry: state.handler_registry,
+        server_ip: state.server_ip
+      ] ++
         if state.handler_timeout, do: [timeout: state.handler_timeout], else: []
 
     case DynamicSupervisor.start_child(state.handler_supervisor, {RequestHandler, handler_opts}) do
-      {:ok, _} -> :ok
-      :ignore -> :ok
-      {:error, reason} -> Logger.warning("DHCP listener: failed to start handler for xid #{packet.xid}: #{inspect(reason)}")
+      {:ok, _} ->
+        :ok
+
+      :ignore ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning(
+          "DHCP listener: failed to start handler for xid #{packet.xid}: #{inspect(reason)}"
+        )
     end
   end
 
@@ -119,9 +154,15 @@ defmodule Shatter.Network.Listener do
           addrs
           |> Enum.flat_map(fn {_name, opts} -> Keyword.get_values(opts, :addr) end)
           |> Enum.find({0, 0, 0, 0}, fn
-            {127, _, _, _} -> false
-            {a, b, c, d} when is_integer(a) and is_integer(b) and is_integer(c) and is_integer(d) -> true
-            _ -> false
+            {127, _, _, _} ->
+              false
+
+            {a, b, c, d}
+            when is_integer(a) and is_integer(b) and is_integer(c) and is_integer(d) ->
+              true
+
+            _ ->
+              false
           end)
 
         _ ->

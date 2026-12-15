@@ -196,7 +196,14 @@ defmodule Shatter.StoreTest do
 
     test "gives way to a transaction holding a candidate: skips it at once, and its renewal stands" do
       now = DateTime.utc_now()
-      lapsed = %{@lease | ip: {192, 168, 1, 1}, state: :bound, expires_at: DateTime.add(now, -1, :second)}
+
+      lapsed = %{
+        @lease
+        | ip: {192, 168, 1, 1},
+          state: :bound,
+          expires_at: DateTime.add(now, -1, :second)
+      }
+
       other = %{lapsed | ip: {192, 168, 1, 2}}
       renewed = %{lapsed | expires_at: DateTime.add(now, 3600, :second)}
       :ok = Store.insert_lease(lapsed)
@@ -216,7 +223,14 @@ defmodule Shatter.StoreTest do
 
     test "keeps a lease renewed between the select and the locked re-read" do
       now = DateTime.utc_now()
-      lapsed = %{@lease | ip: {192, 168, 1, 1}, state: :bound, expires_at: DateTime.add(now, -1, :second)}
+
+      lapsed = %{
+        @lease
+        | ip: {192, 168, 1, 1},
+          state: :bound,
+          expires_at: DateTime.add(now, -1, :second)
+      }
+
       renewed = %{lapsed | ip: {192, 168, 1, 2}, expires_at: DateTime.add(now, 3600, :second)}
       :ok = Store.insert_lease(lapsed)
       :ok = Store.insert_lease(renewed)
@@ -233,11 +247,22 @@ defmodule Shatter.StoreTest do
       now = DateTime.utc_now()
 
       for i <- 1..300,
-          do: :ok = Store.insert_lease(%{@lease | ip: {10, 0, div(i, 256), rem(i, 256)}, state: :bound, expires_at: DateTime.add(now, -1, :second)})
+          do:
+            :ok =
+              Store.insert_lease(%{
+                @lease
+                | ip: {10, 0, div(i, 256), rem(i, 256)},
+                  state: :bound,
+                  expires_at: DateTime.add(now, -1, :second)
+              })
 
       # The sweep's batches follow the table's traversal order; the last record
       # in it falls in the third batch, after two have committed.
-      ips = :mnesia.dirty_select(:leases, [{{:leases, :"$1", :_, :_, :_, :_, :_, :_, :_}, [], [:"$1"]}])
+      ips =
+        :mnesia.dirty_select(:leases, [
+          {{:leases, :"$1", :_, :_, :_, :_, :_, :_, :_}, [], [:"$1"]}
+        ])
+
       broken_ip = List.last(ips)
       [broken] = :mnesia.dirty_read(:leases, broken_ip)
       :ok = :mnesia.dirty_write(put_elem(broken, 3, nil))
@@ -247,12 +272,23 @@ defmodule Shatter.StoreTest do
       assert Enum.all?(deleted, &match?(%Lease{state: :bound}, &1))
       {:ok, left} = Store.list_leases()
       assert length(left) == 100
-      assert MapSet.new(Enum.map(deleted, & &1.ip)) == MapSet.difference(MapSet.new(ips), MapSet.new(left, & &1.ip))
+
+      assert MapSet.new(Enum.map(deleted, & &1.ip)) ==
+               MapSet.difference(MapSet.new(ips), MapSet.new(left, & &1.ip))
     end
 
     test "a batch retried record by record that aborts partway: returns the leases it deleted" do
       now = DateTime.utc_now()
-      lapsed = for n <- 1..4, do: %{@lease | ip: {192, 168, 1, n}, state: :bound, expires_at: DateTime.add(now, -1, :second)}
+
+      lapsed =
+        for n <- 1..4,
+            do: %{
+              @lease
+              | ip: {192, 168, 1, n},
+                state: :bound,
+                expires_at: DateTime.add(now, -1, :second)
+            }
+
       [a, b, contested, broken] = lapsed
       Enum.each(lapsed, &(:ok = Store.insert_lease(&1)))
       :ok = :mnesia.dirty_write(put_elem(lease_record(broken), 3, nil))
@@ -300,7 +336,8 @@ defmodule Shatter.StoreTest do
   end
 
   defp lease_record(%Lease{} = l) do
-    {:leases, l.ip, l.mac, l.expires_at, l.state, l.hostname, l.client_id, l.requested_options, l.granted_by_node}
+    {:leases, l.ip, l.mac, l.expires_at, l.state, l.hostname, l.client_id, l.requested_options,
+     l.granted_by_node}
   end
 
   defp in_offset(%DateTime{} = utc, offset) do

@@ -33,6 +33,7 @@ jobs:
           restore-keys: mix-${{ runner.os }}-otp28-ex1.19-
 
       - run: mix deps.get
+      - run: mix format --check-formatted
       - run: mix compile --warnings-as-errors
       # Includes the multi-node :peer tests (tag :cluster).
       - run: mix test

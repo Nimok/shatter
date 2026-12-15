@@ -114,7 +114,15 @@ defmodule Shatter.API.StatusIntegrationTest do
              "pool_count" => 1,
              "mnesia_status" => "running",
              "leases_by_node" => %{},
-             "pools" => [%{"id" => "status_integration_pool", "size" => 11, "active" => 0, "declined" => 0, "utilization" => 0.0}]
+             "pools" => [
+               %{
+                 "id" => "status_integration_pool",
+                 "size" => 11,
+                 "active" => 0,
+                 "declined" => 0,
+                 "utilization" => 0.0
+               }
+             ]
            }
   end
 
