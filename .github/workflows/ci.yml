@@ -35,6 +35,7 @@ jobs:
       - run: mix deps.get
       - run: mix format --check-formatted
       - run: mix compile --warnings-as-errors
+      - run: mix credo
       # Includes the multi-node :peer tests (tag :cluster).
       - run: mix test
 
@@ -53,3 +54,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: e2e/cluster.sh
+
+  dialyzer:
+    name: dialyzer
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "28"
+          elixir-version: "1.19"
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            deps
+            _build
+            priv/plts
+          key: dialyzer-${{ runner.os }}-otp28-ex1.19-${{ hashFiles('mix.lock') }}
+          restore-keys: dialyzer-${{ runner.os }}-otp28-ex1.19-
+
+      - run: mix deps.get
+      - run: mix dialyzer --format github
