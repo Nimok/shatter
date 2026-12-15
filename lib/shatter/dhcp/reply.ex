@@ -2,6 +2,9 @@ defmodule Shatter.DHCP.Reply do
   @moduledoc """
   Builds server replies (as `Shatter.DHCP.Packet` maps) to a client message,
   and works out where each one is sent (RFC 2131 §4.1).
+
+  Every reply echoes the client identifier (option 61) when the client sent
+  one (RFC 6842 §3).
   """
 
   import Bitwise, only: [|||: 2]
@@ -15,9 +18,16 @@ defmodule Shatter.DHCP.Reply do
   @zero {0, 0, 0, 0}
   @broadcast {255, 255, 255, 255}
 
+  # Client identifier, RFC 6842 §3.
+  @echoed [61]
+
   @spec offer(map(), Lease.t(), Pool.t(), :inet.ip4_address()) :: map()
   def offer(request, %Lease{} = lease, %Pool{} = pool, server_ip) do
-    %{base(request) | yiaddr: lease.ip, options: [{53, @offer} | lease_options(pool, server_ip)]}
+    %{
+      base(request)
+      | yiaddr: lease.ip,
+        options: [{53, @offer} | lease_options(pool, server_ip)] ++ echoed(request)
+    }
   end
 
   @doc "ACK granting `lease`; ciaddr is echoed (non-zero for RENEWING / REBINDING)."
@@ -27,7 +37,7 @@ defmodule Shatter.DHCP.Reply do
       base(request)
       | ciaddr: request.ciaddr,
         yiaddr: lease.ip,
-        options: [{53, @ack} | lease_options(pool, server_ip)]
+        options: [{53, @ack} | lease_options(pool, server_ip)] ++ echoed(request)
     }
   end
 
@@ -37,7 +47,7 @@ defmodule Shatter.DHCP.Reply do
     %{
       base(request)
       | ciaddr: request.ciaddr,
-        options: [{53, @ack} | config_options(pool)] ++ [{54, server_ip}]
+        options: [{53, @ack} | config_options(pool)] ++ [{54, server_ip} | echoed(request)]
     }
   end
 
@@ -46,7 +56,7 @@ defmodule Shatter.DHCP.Reply do
   @spec nak(map(), :inet.ip4_address()) :: map()
   def nak(request, server_ip) do
     flags = if request.giaddr == @zero, do: request.flags, else: request.flags ||| @broadcast_flag
-    %{base(request) | flags: flags, options: [{53, @nak}, {54, server_ip}]}
+    %{base(request) | flags: flags, options: [{53, @nak}, {54, server_ip} | echoed(request)]}
   end
 
   @doc """
@@ -91,6 +101,12 @@ defmodule Shatter.DHCP.Reply do
       file: "",
       options: []
     }
+  end
+
+  # The options in @echoed that the client sent, copied unchanged and in
+  # that order, to go at the end of the reply.
+  defp echoed(request) do
+    @echoed |> Enum.map(&List.keyfind(request.options, &1, 0)) |> Enum.reject(&is_nil/1)
   end
 
   defp lease_options(pool, server_ip),
