@@ -1,7 +1,7 @@
 defmodule Shatter.DHCP.ReplyTest do
   use ExUnit.Case, async: true
 
-  alias Shatter.DHCP.Reply
+  alias Shatter.DHCP.{Packet, Reply}
 
   @zero {0, 0, 0, 0}
   @bcast {255, 255, 255, 255}
@@ -111,6 +111,38 @@ defmodule Shatter.DHCP.ReplyTest do
     test "is left out when the client sent none" do
       for {name, reply} <- replies(request(options: [{53, 1}])) do
         refute List.keymember?(reply.options, 61, 0), "#{name}: #{inspect(reply.options)}"
+      end
+    end
+  end
+
+  describe "relay agent information (option 82, RFC 3046 §2.2)" do
+    # Circuit ID "eth0/1", remote ID 6 bytes, and a sub-option code the server
+    # knows nothing about: all of it must come back byte for byte.
+    @agent_info <<1, 6, "eth0/1", 2, 6, 0xAA, 0xBB, 0xCC, 0, 0, 1, 99, 2, 0xDE, 0xAD>>
+
+    test "is copied unchanged as the last option of every reply" do
+      req =
+        request(giaddr: {10, 1, 0, 1}, options: [{53, 3}, {82, @agent_info}, {61, <<1, 2>>}])
+
+      for {name, reply} <- replies(req) do
+        assert List.last(reply.options) == {82, @agent_info}, "#{name}: #{inspect(reply.options)}"
+        assert Enum.count(reply.options, &match?({82, _}, &1)) == 1
+      end
+    end
+
+    test "comes right before End on the wire" do
+      req = request(giaddr: {10, 1, 0, 1}, options: [{53, 1}, {82, @agent_info}])
+
+      for {name, reply} <- replies(req) do
+        bin = Packet.serialize(reply)
+        tail = <<82, byte_size(@agent_info)>> <> @agent_info <> <<255>>
+        assert String.ends_with?(bin, tail), "#{name}"
+      end
+    end
+
+    test "is left out when the message had none" do
+      for {name, reply} <- replies(request(giaddr: {10, 1, 0, 1}, options: [{53, 1}])) do
+        refute List.keymember?(reply.options, 82, 0), "#{name}: #{inspect(reply.options)}"
       end
     end
   end

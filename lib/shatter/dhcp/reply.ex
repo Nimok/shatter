@@ -3,8 +3,11 @@ defmodule Shatter.DHCP.Reply do
   Builds server replies (as `Shatter.DHCP.Packet` maps) to a client message,
   and works out where each one is sent (RFC 2131 §4.1).
 
-  Every reply echoes the client identifier (option 61) when the client sent
-  one (RFC 6842 §3).
+  Every reply echoes the client identifier (option 61, RFC 6842 §3) and the
+  relay agent information (option 82, RFC 3046 §2.2) of the message it
+  answers, when that message has them. Option 82 is copied unchanged, as the
+  raw binary `Shatter.DHCP.Options` parses it to, and is the reply's last
+  option before End.
   """
 
   import Bitwise, only: [|||: 2]
@@ -18,8 +21,10 @@ defmodule Shatter.DHCP.Reply do
   @zero {0, 0, 0, 0}
   @broadcast {255, 255, 255, 255}
 
-  # Client identifier, RFC 6842 §3.
-  @echoed [61]
+  # Copied from the client's message into the reply, in this order, at the
+  # end: client identifier (RFC 6842 §3), then relay agent information
+  # (RFC 3046 §2.2), which SHOULD be the last option.
+  @echoed [61, 82]
 
   @spec offer(map(), Lease.t(), Pool.t(), :inet.ip4_address()) :: map()
   def offer(request, %Lease{} = lease, %Pool{} = pool, server_ip) do
