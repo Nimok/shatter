@@ -58,26 +58,8 @@ defmodule Shatter.Test.Peer do
   end
 
   @doc "Polls `fun` (a 0-arity closure run on the test node) until it returns a truthy value."
-  def eventually(fun, timeout \\ 20_000, interval \\ 100) do
-    deadline = System.monotonic_time(:millisecond) + timeout
-    do_eventually(fun, deadline, interval)
-  end
-
-  defp do_eventually(fun, deadline, interval) do
-    case fun.() do
-      falsy when falsy in [nil, false] ->
-        if System.monotonic_time(:millisecond) > deadline do
-          raise ExUnit.AssertionError,
-            message: "condition not met in time; last value: #{inspect(falsy)}"
-        else
-          Process.sleep(interval)
-          do_eventually(fun, deadline, interval)
-        end
-
-      value ->
-        value
-    end
-  end
+  def eventually(fun, timeout \\ 20_000, interval \\ 100),
+    do: Shatter.Test.Wait.eventually(fun, timeout, interval)
 end
 
 defmodule Shatter.Test.OnPeer do
@@ -147,6 +129,7 @@ defmodule Shatter.Test.OnPeer do
   Returns `[{mac, result}]`.
   """
   def allocate_together(macs, start_at) do
+    # Deliberate: every peer waits for the same wall-clock instant.
     Process.sleep(max(start_at - System.os_time(:millisecond), 0))
 
     macs

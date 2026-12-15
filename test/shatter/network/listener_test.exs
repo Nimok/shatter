@@ -1,6 +1,8 @@
 defmodule Shatter.Network.ListenerTest do
   use ExUnit.Case, async: false
 
+  import Shatter.Test.Wait, only: [eventually: 1, eventually: 2]
+
   alias Shatter.Network.{HandlerSupervisor, Listener}
   alias Shatter.{DHCP.Packet, Pool, Store}
 
@@ -89,19 +91,6 @@ defmodule Shatter.Network.ListenerTest do
     end
   end
 
-  defp eventually(fun, attempts \\ 30) do
-    if fun.() do
-      true
-    else
-      if attempts > 0 do
-        Process.sleep(10)
-        eventually(fun, attempts - 1)
-      else
-        false
-      end
-    end
-  end
-
   test "listener binds to the configured port", ctx do
     {_pid, port} = start_listener(ctx)
     assert is_integer(port) and port > 0
@@ -171,7 +160,7 @@ defmodule Shatter.Network.ListenerTest do
 
     _offer = recv_packet(client)
 
-    assert eventually(fn -> DynamicSupervisor.count_children(ctx.sup).active == 0 end, 200)
+    assert eventually(fn -> DynamicSupervisor.count_children(ctx.sup).active == 0 end, 2_000)
 
     :gen_udp.close(client)
   end

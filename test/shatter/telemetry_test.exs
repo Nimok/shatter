@@ -7,6 +7,7 @@ defmodule Shatter.TelemetryTest do
   use ExUnit.Case, async: false
 
   import ExUnit.CaptureLog
+  import Shatter.Test.Wait, only: [await_exit: 1]
 
   alias Shatter.Cluster.NodeMonitor
   alias Shatter.Network.{HandlerSupervisor, Listener}
@@ -225,7 +226,7 @@ defmodule Shatter.TelemetryTest do
       {:ok, client} = :gen_udp.open(0, [:binary, active: true])
       on_exit(fn -> :gen_udp.close(client) end)
 
-      {:ok, port: Listener.port(listener), client: client}
+      {:ok, port: Listener.port(listener), client: client, reg: reg}
     end
 
     test "DISCOVER/REQUEST emits :offered then :granted, and :allocation_failed for a second MAC",
@@ -254,11 +255,12 @@ defmodule Shatter.TelemetryTest do
         capture_log([format: "$metadata[$level] $message\n", metadata: [:node, :mac, :ip]], fn ->
           xid = send_msg(ctx, 1, @mac)
           assert %{yiaddr: @ip} = recv(ctx)
+          assert [{handler, ^xid}] = Registry.lookup(ctx.reg, @mac)
           send_msg(ctx, 3, @mac, xid, [{50, @ip}])
           assert %{yiaddr: @ip} = recv(ctx)
           assert_receive {:telemetry, [:shatter, :lease, :granted], _, %{mac: @mac}}
-          # The handler logs right after sending the ACK.
-          Process.sleep(50)
+          # The handler logs right after sending the ACK, then exits.
+          await_exit(handler)
         end)
 
       lines = String.split(log, "\n")

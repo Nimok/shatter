@@ -6,6 +6,8 @@ defmodule Shatter.Network.ExchangeTest do
   """
   use ExUnit.Case, async: false
 
+  import Shatter.Test.Wait, only: [await_exit: 2, eventually: 1]
+
   alias Shatter.Network.{HandlerSupervisor, Listener}
   alias Shatter.{DHCP.Packet, Lease, Pool, Store}
 
@@ -130,19 +132,22 @@ defmodule Shatter.Network.ExchangeTest do
        ctx do
     send_msg(ctx, @discover, 1)
     %{yiaddr: ip} = recv(ctx)
+    # Deliberate: the second DISCOVER comes halfway through the first's timeout.
     Process.sleep(div(@timeout, 2))
 
     send_msg(ctx, @discover, 2)
     assert %{xid: 2, yiaddr: ^ip} = recv(ctx)
+    assert [{handler, 2}] = Registry.lookup(ctx.reg, @mac)
 
-    # Past the first exchange's timeout, before the second's.
+    # Deliberate: past the first exchange's timeout, before the second's; the
+    # point is that nothing happens at the first one's.
     Process.sleep(div(@timeout, 2) + 150)
     assert [{:leases, ^ip, @mac, _, :offered, _, _, _, _}] = mac_records()
 
     # The newer exchange ends unanswered: its offer is withdrawn.
-    Process.sleep(div(@timeout, 2) + 200)
+    assert await_exit(handler, @timeout) == :normal
     assert mac_records() == []
-    assert handlers(ctx) == 0
+    assert eventually(fn -> handlers(ctx) == 0 end)
   end
 
   test "a REQUEST for a superseded exchange is answered as one with no exchange waiting, and the newer exchange goes on",

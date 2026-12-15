@@ -8,6 +8,7 @@ defmodule Shatter.Network.LeaseLifecycleTest do
   use ExUnit.Case, async: false
 
   import ExUnit.CaptureLog
+  import Shatter.Test.Wait, only: [await_handlers: 2]
 
   alias Shatter.Network.{HandlerSupervisor, Listener}
   alias Shatter.{DHCP.Packet, Lease, Pool, Store}
@@ -135,22 +136,6 @@ defmodule Shatter.Network.LeaseLifecycleTest do
   defp lease!(ip) do
     {:ok, lease} = Store.get_lease_by_ip(ip)
     lease
-  end
-
-  # Messages with no reply: give the listener time to start the handler, then
-  # wait for it to finish.
-  defp quiesce(sup) do
-    Process.sleep(50)
-
-    Enum.reduce_while(1..50, nil, fn _, _ ->
-      if DynamicSupervisor.count_children(sup).active == 0,
-        do: {:halt, :ok},
-        else:
-          (
-            Process.sleep(10)
-            {:cont, nil}
-          )
-    end)
   end
 
   defp seconds_left(lease), do: DateTime.diff(lease.expires_at, DateTime.utc_now())
@@ -410,8 +395,9 @@ defmodule Shatter.Network.LeaseLifecycleTest do
   test "RELEASE from a MAC that does not hold the lease is ignored", ctx do
     ip = dora(ctx, @mac_a)
 
-    send_msg(ctx, @release, @mac_b, ciaddr: ip, options: [{54, @server_ip}])
-    quiesce(ctx.sup)
+    await_handlers(ctx.sup, fn ->
+      send_msg(ctx, @release, @mac_b, ciaddr: ip, options: [{54, @server_ip}])
+    end)
 
     refute_reply()
     assert %Lease{mac: @mac_a, state: :bound} = lease!(ip)
@@ -420,8 +406,9 @@ defmodule Shatter.Network.LeaseLifecycleTest do
   test "RELEASE naming another server is ignored", ctx do
     ip = dora(ctx, @mac_a)
 
-    send_msg(ctx, @release, @mac_a, ciaddr: ip, options: [{54, @other_server}])
-    quiesce(ctx.sup)
+    await_handlers(ctx.sup, fn ->
+      send_msg(ctx, @release, @mac_a, ciaddr: ip, options: [{54, @other_server}])
+    end)
 
     assert %Lease{mac: @mac_a, state: :bound} = lease!(ip)
   end
@@ -433,9 +420,11 @@ defmodule Shatter.Network.LeaseLifecycleTest do
 
     log =
       capture_log(fn ->
-        send_msg(ctx, @decline, @mac_a, options: [{50, ip}, {54, @server_ip}])
+        await_handlers(ctx.sup, fn ->
+          send_msg(ctx, @decline, @mac_a, options: [{50, ip}, {54, @server_ip}])
+        end)
+
         refute_reply()
-        quiesce(ctx.sup)
       end)
 
     assert log =~ "aa:bb:cc:dd:ee:01 declined #{:inet.ntoa(ip)}"
@@ -453,8 +442,9 @@ defmodule Shatter.Network.LeaseLifecycleTest do
   test "DECLINE of an address leased to another MAC is ignored", ctx do
     ip = dora(ctx, @mac_b)
 
-    send_msg(ctx, @decline, @mac_a, options: [{50, ip}, {54, @server_ip}])
-    quiesce(ctx.sup)
+    await_handlers(ctx.sup, fn ->
+      send_msg(ctx, @decline, @mac_a, options: [{50, ip}, {54, @server_ip}])
+    end)
 
     assert %Lease{mac: @mac_b, state: :bound} = lease!(ip)
   end
