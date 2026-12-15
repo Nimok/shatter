@@ -8,7 +8,7 @@ defmodule Shatter.API.PoolParams do
 
   import Bitwise
 
-  alias Shatter.Pool
+  alias Shatter.{IP, Pool}
 
   @ip_fields ~w(range_start range_end subnet_mask gateway)
   @required @ip_fields ++ ~w(dns_servers lease_duration_seconds)
@@ -111,7 +111,7 @@ defmodule Shatter.API.PoolParams do
          "subnet_mask" => mask,
          "gateway" => gw
        }) do
-    {first, last, m} = {ip_to_int(rs), ip_to_int(re), ip_to_int(mask)}
+    {first, last, m} = {IP.to_int(rs), IP.to_int(re), IP.to_int(mask)}
     network = first &&& m
     broadcast = network ||| (bnot(m) &&& 0xFFFFFFFF)
     # /31 and /32 have no network or broadcast address to protect (RFC 3021).
@@ -119,8 +119,8 @@ defmodule Shatter.API.PoolParams do
 
     %{}
     |> put_if(first > last, "range_start", "must not be greater than range_end")
-    |> put_if(not same_subnet?(rs, gw, mask), "range_start", "must be in the gateway's subnet")
-    |> put_if(not same_subnet?(re, gw, mask), "range_end", "must be in the gateway's subnet")
+    |> put_if(not IP.same_subnet?(rs, gw, mask), "range_start", "must be in the gateway's subnet")
+    |> put_if(not IP.same_subnet?(re, gw, mask), "range_end", "must be in the gateway's subnet")
     |> put_if(
       first <= last and last - first + 1 > @max_range_size,
       "range_end",
@@ -137,7 +137,7 @@ defmodule Shatter.API.PoolParams do
       "range must not include the subnet's broadcast address"
     )
     |> put_if(
-      first <= ip_to_int(gw) and ip_to_int(gw) <= last,
+      first <= IP.to_int(gw) and IP.to_int(gw) <= last,
       "gateway",
       "must not be inside the range"
     )
@@ -161,15 +161,8 @@ defmodule Shatter.API.PoolParams do
 
   # A mask is contiguous when its host part (the inverted mask) is 2^n - 1.
   defp contiguous_mask?(mask) do
-    m = ip_to_int(mask)
+    m = IP.to_int(mask)
     host = bnot(m) &&& 0xFFFFFFFF
     m != 0 and (host &&& host + 1) == 0
   end
-
-  defp same_subnet?(a, b, mask) do
-    m = ip_to_int(mask)
-    (ip_to_int(a) &&& m) == (ip_to_int(b) &&& m)
-  end
-
-  defp ip_to_int({a, b, c, d}), do: a <<< 24 ||| b <<< 16 ||| c <<< 8 ||| d
 end

@@ -61,7 +61,10 @@ defmodule Shatter.Allocator do
   majority side.
   """
 
+  import Shatter.Store.Records, only: [lease_record: 1]
+
   alias Shatter.{Lease, Pool, Store, Telemetry}
+  alias Shatter.Store.Records
 
   @typedoc "Client details recorded on the lease when present (options 12 and 61)."
   @type client_opts :: [hostname: binary() | nil, client_id: binary() | nil]
@@ -311,7 +314,7 @@ defmodule Shatter.Allocator do
   # checks majority on write locks.
   defp find_active_lease(mac, %Pool{} = pool, now) do
     :mnesia.dirty_index_read(:leases, mac, :mac)
-    |> Enum.map(&record_to_lease/1)
+    |> Enum.map(&Records.to_lease/1)
     |> Enum.filter(&(Lease.active?(&1, now) and Pool.contains?(pool, &1.ip)))
     |> Enum.sort_by(& &1.expires_at, {:desc, DateTime})
     |> Enum.find_value(:error, fn %Lease{ip: ip} ->
@@ -377,8 +380,8 @@ defmodule Shatter.Allocator do
 
   defp scan(pool, size, start, now) do
     taken =
-      :mnesia.match_object({:leases, :_, :_, :_, :_, :_, :_, :_, :_})
-      |> Enum.map(&record_to_lease/1)
+      :mnesia.match_object(lease_record(_: :_))
+      |> Enum.map(&Records.to_lease/1)
       |> Enum.filter(&held?(&1, now))
       |> MapSet.new(& &1.ip)
 
@@ -443,34 +446,13 @@ defmodule Shatter.Allocator do
 
   defp read(ip, lock \\ :read) do
     case :mnesia.read(:leases, ip, lock) do
-      [record] -> record_to_lease(record)
+      [record] -> Records.to_lease(record)
       [] -> nil
     end
   end
 
   defp write(%Lease{} = lease) do
-    :ok = :mnesia.write(lease_record(lease))
+    :ok = :mnesia.write(Records.from_lease(lease))
     lease
-  end
-
-  defp lease_record(%Lease{} = l) do
-    {:leases, l.ip, l.mac, l.expires_at, l.state, l.hostname, l.client_id, l.requested_options,
-     l.granted_by_node}
-  end
-
-  defp record_to_lease(
-         {:leases, ip, mac, expires_at, state, hostname, client_id, requested_options,
-          granted_by_node}
-       ) do
-    %Lease{
-      ip: ip,
-      mac: mac,
-      expires_at: expires_at,
-      state: state,
-      hostname: hostname,
-      client_id: client_id,
-      requested_options: requested_options,
-      granted_by_node: granted_by_node
-    }
   end
 end

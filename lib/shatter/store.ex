@@ -5,43 +5,14 @@ defmodule Shatter.Store do
 
   require Logger
 
-  import Bitwise, only: [&&&: 2]
+  import Shatter.Store.Records, only: [lease_record: 1, pool_record: 1]
 
-  alias Shatter.{Lease, Pool}
+  alias Shatter.{IP, Lease, Pool}
+  alias Shatter.Store.Records
 
   # ── Lifecycle ──────────────────────────────────────────────────────────────
 
   @tables [:leases, :pools]
-
-  @lease_attrs [
-    :ip,
-    :mac,
-    :expires_at,
-    :state,
-    :hostname,
-    :client_id,
-    :requested_options,
-    :granted_by_node
-  ]
-  @pool_attrs [
-    :id,
-    :range_start,
-    :range_end,
-    :subnet_mask,
-    :gateway,
-    :dns_servers,
-    :lease_duration_seconds,
-    :local
-  ]
-  @old_pool_attrs [
-    :id,
-    :range_start,
-    :range_end,
-    :subnet_mask,
-    :gateway,
-    :dns_servers,
-    :lease_duration_seconds
-  ]
 
   @default_formation_window_ms 5_000
   @default_force_load_after_ms 30_000
@@ -175,14 +146,14 @@ defmodule Shatter.Store do
         :ok = ensure_schema_copy(table_type) |> ok!("disc schema")
 
         create_table(:leases, [
-          {:attributes, @lease_attrs},
+          {:attributes, Records.lease_attrs()},
           {:index, [:mac]},
           {table_type, [node()]},
           {:majority, true}
         ])
 
         create_table(:pools, [
-          {:attributes, @pool_attrs},
+          {:attributes, Records.pool_attrs()},
           {table_type, [node()]},
           {:majority, true}
         ])
@@ -345,8 +316,13 @@ defmodule Shatter.Store do
   # ── Local tables (unnamed nodes) ───────────────────────────────────────────
 
   defp ensure_local_tables(table_type) do
-    create_table(:leases, [{:attributes, @lease_attrs}, {:index, [:mac]}, {table_type, [node()]}])
-    create_table(:pools, [{:attributes, @pool_attrs}, {table_type, [node()]}])
+    create_table(:leases, [
+      {:attributes, Records.lease_attrs()},
+      {:index, [:mac]},
+      {table_type, [node()]}
+    ])
+
+    create_table(:pools, [{:attributes, Records.pool_attrs()}, {table_type, [node()]}])
 
     case :mnesia.wait_for_tables(@tables, 5_000) do
       :ok -> :ok
@@ -369,15 +345,11 @@ defmodule Shatter.Store do
   end
 
   defp migrate_table(:pools, _opts) do
+    old_pool_attrs = Records.old_pool_attrs()
+
     case :mnesia.table_info(:pools, :attributes) do
-      @old_pool_attrs ->
-        case :mnesia.transform_table(
-               :pools,
-               fn {_, id, rs, re, sm, gw, dns, dur} ->
-                 {:pools, id, rs, re, sm, gw, dns, dur, true}
-               end,
-               @pool_attrs
-             ) do
+      attrs when attrs == old_pool_attrs ->
+        case :mnesia.transform_table(:pools, &Records.migrate_old_pool/1, Records.pool_attrs()) do
           {:atomic, :ok} -> :ok
           {:aborted, reason} -> raise "pools table migration failed: #{inspect(reason)}"
         end
@@ -434,7 +406,7 @@ defmodule Shatter.Store do
 
   @spec insert_lease(Lease.t()) :: :ok | {:error, term()}
   def insert_lease(%Lease{} = lease) do
-    case txn(fn -> :mnesia.write(lease_to_record(lease)) end) do
+    case txn(fn -> :mnesia.write(Records.from_lease(lease)) end) do
       {:ok, :ok} -> :ok
       {:error, reason} -> {:error, reason}
     end
@@ -444,7 +416,7 @@ defmodule Shatter.Store do
           {:ok, Lease.t()} | {:error, :not_found} | {:error, term()}
   def get_lease_by_ip(ip) do
     case txn(fn -> :mnesia.read(:leases, ip) end) do
-      {:ok, [record]} -> {:ok, record_to_lease(record)}
+      {:ok, [record]} -> {:ok, Records.to_lease(record)}
       {:ok, []} -> {:error, :not_found}
       err -> err
     end
@@ -463,8 +435,8 @@ defmodule Shatter.Store do
 
   @spec list_leases() :: {:ok, [Lease.t()]} | {:error, term()}
   def list_leases do
-    case txn(fn -> :mnesia.match_object({:leases, :_, :_, :_, :_, :_, :_, :_, :_}) end) do
-      {:ok, records} -> {:ok, Enum.map(records, &record_to_lease/1)}
+    case txn(fn -> :mnesia.match_object(lease_record(_: :_)) end) do
+      {:ok, records} -> {:ok, Enum.map(records, &Records.to_lease/1)}
       err -> err
     end
   end
@@ -476,10 +448,10 @@ defmodule Shatter.Store do
         {:error, :not_found}
 
       {:ok, [record]} ->
-        {:ok, record_to_lease(record)}
+        {:ok, Records.to_lease(record)}
 
       {:ok, records} ->
-        {:ok, records |> Enum.map(&record_to_lease/1) |> Enum.max_by(& &1.expires_at, DateTime)}
+        {:ok, records |> Enum.map(&Records.to_lease/1) |> Enum.max_by(& &1.expires_at, DateTime)}
 
       err ->
         err
@@ -574,7 +546,7 @@ defmodule Shatter.Store do
   # reclaimable?/2). A match spec tries its clauses in order and returns an
   # object once, for the first clause that matches.
   defp expired_candidates(now) do
-    head = {:leases, :"$3", :_, :"$1", :"$2", :_, :_, :_, :_}
+    head = lease_record(ip: :"$3", expires_at: :"$1", state: :"$2", _: :_)
 
     spec = [
       {head, [{:==, :"$2", :expired}], [:"$3"]},
@@ -606,7 +578,7 @@ defmodule Shatter.Store do
       [record] ->
         if reclaimable?(record, now) do
           :ok = :mnesia.delete({:leases, ip})
-          [record_to_lease(record)]
+          [Records.to_lease(record)]
         else
           []
         end
@@ -616,9 +588,9 @@ defmodule Shatter.Store do
     end
   end
 
-  defp reclaimable?({:leases, _ip, _mac, _expires_at, :expired, _, _, _, _}, _now), do: true
+  defp reclaimable?(lease_record(state: :expired), _now), do: true
 
-  defp reclaimable?({:leases, _ip, _mac, expires_at, _state, _, _, _, _}, now),
+  defp reclaimable?(lease_record(expires_at: expires_at), now),
     do: DateTime.compare(expires_at, now) == :lt
 
   # ── Match specs on expires_at ──────────────────────────────────────────────
@@ -657,7 +629,7 @@ defmodule Shatter.Store do
 
   @spec insert_pool(Pool.t()) :: :ok | {:error, term()}
   def insert_pool(%Pool{} = pool) do
-    case txn(fn -> :mnesia.write(pool_to_record(pool)) end) do
+    case txn(fn -> :mnesia.write(Records.from_pool(pool)) end) do
       {:ok, :ok} -> :ok
       {:error, reason} -> {:error, reason}
     end
@@ -673,11 +645,11 @@ defmodule Shatter.Store do
   def insert_new_pool(%Pool{} = pool) do
     transaction(fn ->
       existing =
-        :mnesia.match_object({:pools, :_, :_, :_, :_, :_, :_, :_, :_})
-        |> Enum.map(&record_to_pool/1)
+        :mnesia.match_object(pool_record(_: :_))
+        |> Enum.map(&Records.to_pool/1)
 
       case pool_conflict(existing, pool) do
-        nil -> :mnesia.write(pool_to_record(pool))
+        nil -> :mnesia.write(Records.from_pool(pool))
         message -> :mnesia.abort({:conflict, message})
       end
     end)
@@ -699,14 +671,14 @@ defmodule Shatter.Store do
   end
 
   defp ranges_overlap?(%Pool{} = a, %Pool{} = b) do
-    ip_to_int(a.range_start) <= ip_to_int(b.range_end) and
-      ip_to_int(b.range_start) <= ip_to_int(a.range_end)
+    IP.to_int(a.range_start) <= IP.to_int(b.range_end) and
+      IP.to_int(b.range_start) <= IP.to_int(a.range_end)
   end
 
   @spec get_pool(term()) :: {:ok, Pool.t()} | {:error, :not_found} | {:error, term()}
   def get_pool(id) do
     case txn(fn -> :mnesia.read(:pools, id) end) do
-      {:ok, [record]} -> {:ok, record_to_pool(record)}
+      {:ok, [record]} -> {:ok, Records.to_pool(record)}
       {:ok, []} -> {:error, :not_found}
       err -> err
     end
@@ -724,20 +696,20 @@ defmodule Shatter.Store do
 
   @spec list_pools() :: {:ok, [Pool.t()]} | {:error, term()}
   def list_pools do
-    case txn(fn -> :mnesia.match_object({:pools, :_, :_, :_, :_, :_, :_, :_, :_}) end) do
-      {:ok, records} -> {:ok, Enum.map(records, &record_to_pool/1)}
+    case txn(fn -> :mnesia.match_object(pool_record(_: :_)) end) do
+      {:ok, records} -> {:ok, Enum.map(records, &Records.to_pool/1)}
       err -> err
     end
   end
 
   @spec find_pool_for_giaddr(:inet.ip4_address()) :: {:ok, Pool.t()} | {:error, :no_pool | term()}
   def find_pool_for_giaddr({0, 0, 0, 0}) do
-    case txn(fn -> :mnesia.match_object({:pools, :_, :_, :_, :_, :_, :_, :_, true}) end) do
+    case txn(fn -> :mnesia.match_object(pool_record(local: true, _: :_)) end) do
       {:ok, []} ->
         {:error, :no_pool}
 
       {:ok, records} ->
-        pool = records |> Enum.map(&record_to_pool/1) |> Enum.min_by(& &1.id)
+        pool = records |> Enum.map(&Records.to_pool/1) |> Enum.min_by(& &1.id)
         {:ok, pool}
 
       err ->
@@ -748,7 +720,7 @@ defmodule Shatter.Store do
   def find_pool_for_giaddr(giaddr) do
     case list_pools() do
       {:ok, pools} ->
-        case Enum.filter(pools, &(not &1.local and same_subnet?(&1, giaddr))) do
+        case Enum.filter(pools, &(not &1.local and Pool.same_subnet?(&1, giaddr))) do
           [] -> {:error, :no_pool}
           matches -> {:ok, Enum.min_by(matches, & &1.id)}
         end
@@ -778,8 +750,6 @@ defmodule Shatter.Store do
   end
 
   # ── Status ─────────────────────────────────────────────────────────────────
-
-  @tables [:leases, :pools]
 
   @type mnesia_status :: :running | :stopped | :no_majority
   @type table_info :: %{majority: boolean(), all_nodes: [node()], active_replicas: [node()]}
@@ -857,8 +827,8 @@ defmodule Shatter.Store do
   defp scan_leases(now) do
     spec =
       for state <- [:offered, :bound, :declined] do
-        {{:leases, :"$1", :_, :"$2", state, :_, :_, :_, :"$3"}, [],
-         [{{:"$1", :"$2", state, :"$3"}}]}
+        {lease_record(ip: :"$1", expires_at: :"$2", state: state, granted_by_node: :"$3", _: :_),
+         [], [{{:"$1", :"$2", state, :"$3"}}]}
       end
 
     safe_dirty(fn ->
@@ -868,11 +838,11 @@ defmodule Shatter.Store do
                                             {count, by_node, active, declined} = acc ->
           cond do
             Lease.active?(%Lease{ip: ip, mac: nil, expires_at: expires_at, state: state}, now) ->
-              {count + 1, Map.update(by_node, node, 1, &(&1 + 1)), [ip_to_int(ip) | active],
+              {count + 1, Map.update(by_node, node, 1, &(&1 + 1)), [IP.to_int(ip) | active],
                declined}
 
             state == :declined and DateTime.compare(expires_at, now) == :gt ->
-              {count, by_node, active, [ip_to_int(ip) | declined]}
+              {count, by_node, active, [IP.to_int(ip) | declined]}
 
             true ->
               acc
@@ -892,13 +862,13 @@ defmodule Shatter.Store do
 
   defp pool_usage({:ok, leases}) do
     safe_dirty(fn ->
-      :mnesia.dirty_match_object({:pools, :_, :_, :_, :_, :_, :_, :_, :_})
-      |> Enum.map(&record_to_pool/1)
+      :mnesia.dirty_match_object(pool_record(_: :_))
+      |> Enum.map(&Records.to_pool/1)
       |> Enum.sort_by(& &1.id)
       |> Enum.map(fn %Pool{range_start: first, range_end: last} = pool ->
         size = Pool.size(pool)
-        active = count_between(leases.active, ip_to_int(first), ip_to_int(last))
-        declined = count_between(leases.declined, ip_to_int(first), ip_to_int(last))
+        active = count_between(leases.active, IP.to_int(first), IP.to_int(last))
+        declined = count_between(leases.declined, IP.to_int(first), IP.to_int(last))
 
         %{
           id: pool.id,
@@ -986,12 +956,12 @@ defmodule Shatter.Store do
     # The expiry check needs DateTime.compare/2, which a match spec cannot do.
     spec =
       for state <- [:offered, :bound] do
-        {{:leases, :_, :_, :_, state, :_, :_, :_, :_}, [], [:"$_"]}
+        {lease_record(state: state, _: :_), [], [:"$_"]}
       end
 
     safe_txn(fn ->
       :mnesia.select(:leases, spec)
-      |> Enum.count(&Lease.active?(record_to_lease(&1), now))
+      |> Enum.count(&Lease.active?(Records.to_lease(&1), now))
     end)
   end
 
@@ -1016,68 +986,4 @@ defmodule Shatter.Store do
   # ── Helpers ────────────────────────────────────────────────────────────────
 
   defp txn(fun), do: transaction(fun)
-
-  defp lease_to_record(%Lease{} = l) do
-    {:leases, l.ip, l.mac, l.expires_at, l.state, l.hostname, l.client_id, l.requested_options,
-     l.granted_by_node}
-  end
-
-  defp record_to_lease(
-         {:leases, ip, mac, expires_at, state, hostname, client_id, requested_options,
-          granted_by_node}
-       ) do
-    %Lease{
-      ip: ip,
-      mac: mac,
-      expires_at: expires_at,
-      state: state,
-      hostname: hostname,
-      client_id: client_id,
-      requested_options: requested_options,
-      granted_by_node: granted_by_node
-    }
-  end
-
-  defp pool_to_record(%Pool{} = p) do
-    {:pools, p.id, p.range_start, p.range_end, p.subnet_mask, p.gateway, p.dns_servers,
-     p.lease_duration_seconds, p.local}
-  end
-
-  defp record_to_pool(
-         {:pools, id, range_start, range_end, subnet_mask, gateway, dns_servers,
-          lease_duration_seconds, local}
-       ) do
-    %Pool{
-      id: id,
-      range_start: range_start,
-      range_end: range_end,
-      subnet_mask: subnet_mask,
-      gateway: gateway,
-      dns_servers: dns_servers,
-      lease_duration_seconds: lease_duration_seconds,
-      local: local
-    }
-  end
-
-  defp record_to_pool(
-         {:pools, id, range_start, range_end, subnet_mask, gateway, dns_servers,
-          lease_duration_seconds}
-       ) do
-    %Pool{
-      id: id,
-      range_start: range_start,
-      range_end: range_end,
-      subnet_mask: subnet_mask,
-      gateway: gateway,
-      dns_servers: dns_servers,
-      lease_duration_seconds: lease_duration_seconds,
-      local: false
-    }
-  end
-
-  defp same_subnet?(%Pool{range_start: start, subnet_mask: mask}, ip) do
-    (ip_to_int(ip) &&& ip_to_int(mask)) == (ip_to_int(start) &&& ip_to_int(mask))
-  end
-
-  defp ip_to_int({a, b, c, d}), do: a * 16_777_216 + b * 65_536 + c * 256 + d
 end
