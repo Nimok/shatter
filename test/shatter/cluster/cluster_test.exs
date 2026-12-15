@@ -89,6 +89,46 @@ defmodule Shatter.Cluster.ClusterTest do
     assert call(n2, OnPeer, :lease_macs, []) == Enum.sort(macs)
   end
 
+  # Every node that answers a broadcast DISCOVER offers the client the same
+  # lease record. A node that sees the client's REQUEST name a peer (or whose
+  # exchange times out) must not delete that record from under the peer.
+  test "a node withdrawing an offer it shares with a peer leaves it for the peer to bind; unbound, it lapses at the offer hold",
+       ctx do
+    [n1, n2] = start_cluster(ctx, [:n1, :n2])
+    assert call(n1, OnPeer, :insert_pool, []) == :ok
+    assert {:ok, %{ip: ip}} = call(n1, OnPeer, :allocate, ["mac-shared"])
+    assert {:ok, %{ip: ^ip, state: :offered}} = call(n2, OnPeer, :allocate, ["mac-shared"])
+
+    # The client chose n2: n1 sees its REQUEST first and withdraws its offer.
+    assert call(n1, Shatter.Allocator, :withdraw_offer, ["mac-shared", ip]) == :shared
+
+    # Another client asking for that very address does not get it ...
+    assert {:ok, %{ip: other_ip}} =
+             call(n1, OnPeer, :allocate, ["mac-other", [requested_ip: ip]])
+
+    assert other_ip != ip
+    # ... and n2 binds it: an ACK, not a NAK.
+    assert {:ok, %{ip: ^ip, state: :bound}} = call(n2, OnPeer, :bind, ["mac-shared", ip])
+
+    # An offer that both nodes withdraw (their exchanges time out) and no node
+    # binds still frees its address when the offer hold passes.
+    for peer <- [n1, n2],
+        do: call(peer, Application, :put_env, [:shatter, :offer_hold_seconds, 1])
+
+    assert {:ok, %{ip: lapsing}} = call(n1, OnPeer, :allocate, ["mac-gone"])
+    assert {:ok, %{ip: ^lapsing}} = call(n2, OnPeer, :allocate, ["mac-gone"])
+
+    for peer <- [n1, n2],
+        do: :shared = call(peer, Shatter.Allocator, :withdraw_offer, ["mac-gone", lapsing])
+
+    eventually(fn ->
+      match?(
+        {:ok, %{ip: ^lapsing}},
+        call(n2, OnPeer, :allocate, ["mac-next", [requested_ip: lapsing]])
+      )
+    end)
+  end
+
   test "a node started later joins the existing cluster as a disc replica", ctx do
     [n1, _n2] = start_cluster(ctx, [:n1, :n2])
     assert call(n1, OnPeer, :insert_pool, []) == :ok

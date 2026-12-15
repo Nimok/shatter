@@ -123,7 +123,9 @@ defmodule Shatter.Test.OnPeer do
 
   def insert_pool, do: Store.insert_pool(@pool)
 
-  def allocate(mac), do: Allocator.allocate(mac, @pool)
+  def allocate(mac, opts \\ []), do: Allocator.allocate(mac, @pool, opts)
+
+  def bind(mac, ip), do: Allocator.bind(mac, ip, @pool)
 
   @doc """
   Allocates for every MAC in `macs` at once, one process each, starting at

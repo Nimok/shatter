@@ -24,9 +24,12 @@ defmodule Shatter.Allocator do
 
   An `:offered` record holds its address only briefly: `offer_hold_seconds`
   (config, default 60 s) or the pool's lease duration if that is shorter.
-  The full lease starts at the ACK. The handler also withdraws an offer the
-  client turns down (`withdraw_offer/2`), so unanswered or declined offers
-  don't keep addresses out of the pool (RFC 2131 §3.1 step 4).
+  The full lease starts at the ACK. On a single node the handler also
+  withdraws an offer the client turns down (`withdraw_offer/2`), so
+  unanswered or declined offers don't keep addresses out of the pool (RFC
+  2131 §3.1 step 4). In a cluster an offer is shared by every node that
+  answered the DISCOVER, so it is left to lapse at the end of its hold instead
+  (see `withdraw_offer/2`).
 
   Every function that writes checks, inside its transaction, that the pool
   still exists: a pool deleted mid-exchange gets `{:error, :no_pool}`.
@@ -193,16 +196,30 @@ defmodule Shatter.Allocator do
   server, or never answered. Only an `:offered` record of this MAC is removed;
   a bound lease (a client re-DISCOVERing while bound is offered its lease) and
   anyone else's record are left alone. Returns `:ok` either way.
+
+  In a cluster it removes nothing and returns `:shared`. Every node that
+  answers a broadcast DISCOVER offers the client the same record (see "One
+  client, one address"), and no node can tell whether a peer's exchange is
+  about to bind it: the client may have chosen that peer (a REQUEST naming
+  another server), or answer it after this node's exchange timed out.
+  Deleting the record would free the address for another client before the
+  peer binds it, and the client would get a NAK. An offer no node binds still
+  frees its address when its hold passes (`offer_hold_seconds`), and the lease
+  reaper deletes the record. A node is alone when no other node holds an
+  active `:leases` replica, so a node of a cluster whose peers are down
+  withdraws offers again (though without a majority it makes none).
   """
-  @spec withdraw_offer(binary(), :inet.ip4_address()) :: :ok | {:error, term()}
+  @spec withdraw_offer(binary(), :inet.ip4_address()) :: :ok | :shared | {:error, term()}
   def withdraw_offer(mac, ip) do
     transaction(fn ->
-      case read(ip) do
-        %Lease{mac: ^mac, state: :offered} -> :mnesia.delete({:leases, ip})
-        _ -> :ok
+      cond do
+        :mnesia.table_info(:leases, :where_to_write) != [node()] -> :shared
+        match?(%Lease{mac: ^mac, state: :offered}, read(ip)) -> :mnesia.delete({:leases, ip})
+        true -> :ok
       end
     end)
     |> case do
+      {:ok, :shared} -> :shared
       {:ok, _} -> :ok
       error -> error
     end

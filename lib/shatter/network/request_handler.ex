@@ -203,11 +203,10 @@ defmodule Shatter.Network.RequestHandler do
     cond do
       not addressed_to_us?(request, state.server_ip) ->
         # The client accepted another server's offer: ours is declined
-        # (RFC 2131 §3.1 step 4), so free the address.
-        Logger.debug(
-          "DHCP: client chose server #{:inet.ntoa(ip_option(request, 54))}; offer withdrawn"
-        )
-
+        # (RFC 2131 §3.1 step 4), so free the address. Unless that server is
+        # a peer, which offered the same record and is about to bind it: in a
+        # cluster the offer is left to lapse (see Allocator.withdraw_offer/2).
+        Logger.debug("DHCP: client chose server #{:inet.ntoa(ip_option(request, 54))}")
         withdraw_offer(state)
 
       requested_ip(request) != state.lease.ip ->
@@ -230,7 +229,7 @@ defmodule Shatter.Network.RequestHandler do
   end
 
   def handle_info(:timeout, state) do
-    Logger.debug("DHCP: no REQUEST within #{state.timeout} ms; exchange ended, offer withdrawn")
+    Logger.debug("DHCP: no REQUEST within #{state.timeout} ms; exchange ended")
     withdraw_offer(state)
     finish(state)
   end
@@ -422,7 +421,10 @@ defmodule Shatter.Network.RequestHandler do
   defp withdraw_offer(%{lease: %{ip: ip}, packet: discover}) do
     case Allocator.withdraw_offer(trim_chaddr(discover), ip) do
       :ok ->
-        :ok
+        Logger.debug("DHCP: offer withdrawn")
+
+      :shared ->
+        Logger.debug("DHCP: offer may be shared with other nodes; left to lapse")
 
       {:error, reason} ->
         Logger.warning("DHCP: could not withdraw offer of #{:inet.ntoa(ip)}: #{inspect(reason)}")
