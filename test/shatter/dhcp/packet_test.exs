@@ -104,4 +104,12 @@ defmodule Shatter.DHCP.PacketTest do
     {:ok, original} = raw(2, 2, opts) |> Packet.parse()
     assert {:ok, ^original} = original |> Packet.serialize() |> Packet.parse()
   end
+
+  test "message_type/1 names option 53" do
+    assert Packet.message_type(%{options: [{53, 1}]}) == :discover
+    assert Packet.message_type(%{options: [{12, "host"}, {53, 3}]}) == :request
+    assert Packet.message_type(%{options: [{53, 8}]}) == :inform
+    assert Packet.message_type(%{options: [{53, 99}]}) == nil
+    assert Packet.message_type(%{options: []}) == nil
+  end
 end
