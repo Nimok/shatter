@@ -7,7 +7,21 @@ defmodule Shatter.DHCP.ReplyTest do
   @bcast {255, 255, 255, 255}
   @server {10, 0, 0, 2}
 
-  defp request(fields), do: Map.merge(%{op: 1, htype: 1, hlen: 6, xid: 1, flags: 0, ciaddr: @zero, giaddr: @zero, chaddr: <<1, 2, 3, 4, 5, 6>>}, Map.new(fields))
+  defp request(fields),
+    do:
+      Map.merge(
+        %{
+          op: 1,
+          htype: 1,
+          hlen: 6,
+          xid: 1,
+          flags: 0,
+          ciaddr: @zero,
+          giaddr: @zero,
+          chaddr: <<1, 2, 3, 4, 5, 6>>
+        },
+        Map.new(fields)
+      )
 
   @ack %{options: [{53, 5}]}
 
@@ -20,8 +34,17 @@ defmodule Shatter.DHCP.ReplyTest do
 
     test "the ACK to a relayed INFORM goes straight to ciaddr:68 (§4.3.5), not to the relay" do
       req = request(giaddr: {10, 1, 0, 1}, ciaddr: {10, 1, 0, 50})
-      pool = %Shatter.Pool{id: :p, range_start: {10, 1, 0, 10}, range_end: {10, 1, 0, 20}, subnet_mask: {255, 255, 255, 0},
-                           gateway: {10, 1, 0, 1}, dns_servers: [{1, 1, 1, 1}], lease_duration_seconds: 60}
+
+      pool = %Shatter.Pool{
+        id: :p,
+        range_start: {10, 1, 0, 10},
+        range_end: {10, 1, 0, 20},
+        subnet_mask: {255, 255, 255, 0},
+        gateway: {10, 1, 0, 1},
+        dns_servers: [{1, 1, 1, 1}],
+        lease_duration_seconds: 60
+      }
+
       assert Reply.destination(req, Reply.inform_ack(req, pool, @server)) == {{10, 1, 0, 50}, 68}
     end
 

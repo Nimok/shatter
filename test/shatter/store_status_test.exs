@@ -60,7 +60,13 @@ defmodule Shatter.StoreStatusTest do
 
   describe "status on the single-node test setup" do
     test "reports running with zero counts on empty tables" do
-      assert Store.status() == %{mnesia_status: :running, lease_count: 0, pool_count: 0, leases_by_node: %{}, pools: []}
+      assert Store.status() == %{
+               mnesia_status: :running,
+               lease_count: 0,
+               pool_count: 0,
+               leases_by_node: %{},
+               pools: []
+             }
     end
 
     test "mnesia_status/0 is :running" do
@@ -143,19 +149,19 @@ defmodule Shatter.StoreStatusTest do
       :ok = Store.insert_pool(pool("b", {10, 0, 1, 1}, {10, 0, 1, 4}))
 
       for l <- [
-            lease({10, 0, 0, 100}, :bound, 60, :"n1@host"),
-            lease({10, 0, 0, 101}, :offered, 60, :"n2@host"),
+            lease({10, 0, 0, 100}, :bound, 60, :n1@host),
+            lease({10, 0, 0, 101}, :offered, 60, :n2@host),
             # Declined and still held: counts toward utilization, not as active.
-            lease({10, 0, 0, 102}, :declined, 60, :"n1@host"),
+            lease({10, 0, 0, 102}, :declined, 60, :n1@host),
             # Declined but past expires_at: released, counts nowhere.
-            lease({10, 0, 0, 103}, :declined, -1, :"n1@host"),
+            lease({10, 0, 0, 103}, :declined, -1, :n1@host),
             # Expired by time and by state: count nowhere.
-            lease({10, 0, 0, 104}, :bound, -1, :"n1@host"),
-            lease({10, 0, 0, 105}, :expired, 60, :"n2@host"),
-            lease({10, 0, 1, 1}, :bound, 60, :"n2@host"),
-            lease({10, 0, 1, 2}, :bound, 60, :"n2@host"),
+            lease({10, 0, 0, 104}, :bound, -1, :n1@host),
+            lease({10, 0, 0, 105}, :expired, 60, :n2@host),
+            lease({10, 0, 1, 1}, :bound, 60, :n2@host),
+            lease({10, 0, 1, 2}, :bound, 60, :n2@host),
             # Active but in no pool: counted per node, not per pool.
-            lease({10, 9, 9, 9}, :bound, 60, :"n1@host")
+            lease({10, 9, 9, 9}, :bound, 60, :n1@host)
           ] do
         :ok = Store.insert_lease(l)
       end
@@ -163,7 +169,7 @@ defmodule Shatter.StoreStatusTest do
       status = Store.status(@now)
 
       assert status.lease_count == 5
-      assert status.leases_by_node == %{"n1@host": 2, "n2@host": 3}
+      assert status.leases_by_node == %{n1@host: 2, n2@host: 3}
 
       assert status.pools == [
                %{id: "a", size: 10, active: 2, declined: 1, utilization: 0.3},
@@ -173,9 +179,13 @@ defmodule Shatter.StoreStatusTest do
 
     test "the per-node counts add up to lease_count" do
       for n <- 1..20 do
-        node = Enum.at([:"n1@host", :"n2@host", :"n3@host", nil], rem(n, 4))
+        node = Enum.at([:n1@host, :n2@host, :n3@host, nil], rem(n, 4))
         state = Enum.at([:offered, :bound, :bound, :expired, :declined], rem(n, 5))
-        :ok = Store.insert_lease(lease({10, 0, 2, n}, state, if(rem(n, 3) == 0, do: -5, else: 60), node))
+
+        :ok =
+          Store.insert_lease(
+            lease({10, 0, 2, n}, state, if(rem(n, 3) == 0, do: -5, else: 60), node)
+          )
       end
 
       status = Store.status(@now)
@@ -187,7 +197,7 @@ defmodule Shatter.StoreStatusTest do
     test "a size-1 pool with one active lease is fully used; an empty pool is unused" do
       :ok = Store.insert_pool(pool("full", {10, 0, 3, 1}, {10, 0, 3, 1}))
       :ok = Store.insert_pool(pool("empty", {10, 0, 4, 1}, {10, 0, 4, 50}))
-      :ok = Store.insert_lease(lease({10, 0, 3, 1}, :bound, 60, :"n1@host"))
+      :ok = Store.insert_lease(lease({10, 0, 3, 1}, :bound, 60, :n1@host))
 
       assert Store.status(@now).pools == [
                %{id: "empty", size: 50, active: 0, declined: 0, utilization: 0.0},
@@ -196,7 +206,7 @@ defmodule Shatter.StoreStatusTest do
     end
 
     test "does not wait for a write lock on the leases table" do
-      :ok = Store.insert_lease(lease({10, 0, 6, 1}, :bound, 60, :"n1@host"))
+      :ok = Store.insert_lease(lease({10, 0, 6, 1}, :bound, 60, :n1@host))
       test = self()
 
       holder =
@@ -210,13 +220,13 @@ defmodule Shatter.StoreStatusTest do
 
       assert_receive :locked
       task = Task.async(fn -> Store.status(@now) end)
-      assert {:ok, %{lease_count: 1, leases_by_node: %{"n1@host": 1}}} = Task.yield(task, 1_000)
+      assert {:ok, %{lease_count: 1, leases_by_node: %{n1@host: 1}}} = Task.yield(task, 1_000)
       send(holder, :release)
     end
 
     test "utilization is rounded to 4 decimals" do
       :ok = Store.insert_pool(pool("thirds", {10, 0, 5, 1}, {10, 0, 5, 3}))
-      :ok = Store.insert_lease(lease({10, 0, 5, 1}, :bound, 60, :"n1@host"))
+      :ok = Store.insert_lease(lease({10, 0, 5, 1}, :bound, 60, :n1@host))
 
       assert [%{utilization: 0.3333}] = Store.status(@now).pools
     end

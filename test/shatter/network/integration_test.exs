@@ -33,7 +33,9 @@ defmodule Shatter.Network.IntegrationTest do
     start_supervised!({HandlerSupervisor, [name: sup_name]})
 
     listener_pid =
-      start_supervised!({Listener, port: 0, handler_supervisor: sup_name, handler_registry: reg_name})
+      start_supervised!(
+        {Listener, port: 0, handler_supervisor: sup_name, handler_registry: reg_name}
+      )
 
     port = Listener.port(listener_pid)
 
@@ -54,12 +56,20 @@ defmodule Shatter.Network.IntegrationTest do
 
     pkt =
       Packet.serialize(%{
-        op: 1, htype: 1, hlen: 6, hops: 0,
-        xid: xid, secs: 0, flags: 0,
-        ciaddr: {0, 0, 0, 0}, yiaddr: {0, 0, 0, 0},
-        siaddr: {0, 0, 0, 0}, giaddr: {0, 0, 0, 0},
+        op: 1,
+        htype: 1,
+        hlen: 6,
+        hops: 0,
+        xid: xid,
+        secs: 0,
+        flags: 0,
+        ciaddr: {0, 0, 0, 0},
+        yiaddr: {0, 0, 0, 0},
+        siaddr: {0, 0, 0, 0},
+        giaddr: {0, 0, 0, 0},
         chaddr: padded_chaddr(mac),
-        sname: "", file: "",
+        sname: "",
+        file: "",
         options: [{53, 1}, {55, [1, 3, 6, 51]}]
       })
 
@@ -70,12 +80,20 @@ defmodule Shatter.Network.IntegrationTest do
   defp send_request(client, mac, xid, requested_ip, port, extra_options \\ []) do
     pkt =
       Packet.serialize(%{
-        op: 1, htype: 1, hlen: 6, hops: 0,
-        xid: xid, secs: 0, flags: 0,
-        ciaddr: {0, 0, 0, 0}, yiaddr: {0, 0, 0, 0},
-        siaddr: {0, 0, 0, 0}, giaddr: {0, 0, 0, 0},
+        op: 1,
+        htype: 1,
+        hlen: 6,
+        hops: 0,
+        xid: xid,
+        secs: 0,
+        flags: 0,
+        ciaddr: {0, 0, 0, 0},
+        yiaddr: {0, 0, 0, 0},
+        siaddr: {0, 0, 0, 0},
+        giaddr: {0, 0, 0, 0},
         chaddr: padded_chaddr(mac),
-        sname: "", file: "",
+        sname: "",
+        file: "",
         options: [{53, 3}, {50, requested_ip} | extra_options]
       })
 
@@ -363,7 +381,9 @@ defmodule Shatter.Network.IntegrationTest do
 
   # ── Lease clock ────────────────────────────────────────────────────────────
 
-  test "a client that DISCOVERs again while its lease is bound is ACKed the same IP", %{port: port} do
+  test "a client that DISCOVERs again while its lease is bound is ACKed the same IP", %{
+    port: port
+  } do
     client = open_client()
 
     xid1 = send_discover(client, @mac_a, port)
@@ -403,7 +423,10 @@ defmodule Shatter.Network.IntegrationTest do
 
   # ── REQUEST edge cases ─────────────────────────────────────────────────────
 
-  test "REQUEST naming another server is not ACKed and withdraws our offer", %{port: port, sup: sup} do
+  test "REQUEST naming another server is not ACKed and withdraws our offer", %{
+    port: port,
+    sup: sup
+  } do
     client = open_client()
     xid = send_discover(client, @mac_a, port)
     offer = recv_packet(client)
@@ -417,7 +440,10 @@ defmodule Shatter.Network.IntegrationTest do
     :gen_udp.close(client)
   end
 
-  test "an offer that is never answered is withdrawn when the exchange times out", %{port: port, sup: sup} do
+  test "an offer that is never answered is withdrawn when the exchange times out", %{
+    port: port,
+    sup: sup
+  } do
     client = open_client()
     send_discover(client, @mac_a, port)
     offer = recv_packet(client)
@@ -430,7 +456,10 @@ defmodule Shatter.Network.IntegrationTest do
     :gen_udp.close(client)
   end
 
-  test "a re-DISCOVER while bound that is never answered keeps the bound lease", %{port: port, sup: sup} do
+  test "a re-DISCOVER while bound that is never answered keeps the bound lease", %{
+    port: port,
+    sup: sup
+  } do
     client = open_client()
     xid = send_discover(client, @mac_a, port)
     offer = recv_packet(client)
@@ -517,12 +546,20 @@ defmodule Shatter.Network.IntegrationTest do
 
     bad =
       Packet.serialize(%{
-        op: 1, htype: 1, hlen: 255, hops: 0,
-        xid: 1, secs: 0, flags: 0,
-        ciaddr: {0, 0, 0, 0}, yiaddr: {0, 0, 0, 0},
-        siaddr: {0, 0, 0, 0}, giaddr: {0, 0, 0, 0},
+        op: 1,
+        htype: 1,
+        hlen: 255,
+        hops: 0,
+        xid: 1,
+        secs: 0,
+        flags: 0,
+        ciaddr: {0, 0, 0, 0},
+        yiaddr: {0, 0, 0, 0},
+        siaddr: {0, 0, 0, 0},
+        giaddr: {0, 0, 0, 0},
         chaddr: padded_chaddr(@mac_a),
-        sname: "", file: "",
+        sname: "",
+        file: "",
         options: [{53, 1}]
       })
 
@@ -558,10 +595,7 @@ defmodule Shatter.Network.IntegrationTest do
     listener_pid =
       start_supervised!(
         {Listener,
-         port: 0,
-         handler_supervisor: sup,
-         handler_registry: reg,
-         handler_timeout: 5_000},
+         port: 0, handler_supervisor: sup, handler_registry: reg, handler_timeout: 5_000},
         id: :crash_test_listener
       )
 
@@ -580,8 +614,12 @@ defmodule Shatter.Network.IntegrationTest do
     handler_a_pid =
       Enum.reduce_while(1..30, nil, fn _, _ ->
         case Registry.lookup(reg, @mac_a) do
-          [{pid, _}] when is_pid(pid) -> {:halt, pid}
-          _ -> Process.sleep(10); {:cont, nil}
+          [{pid, _}] when is_pid(pid) ->
+            {:halt, pid}
+
+          _ ->
+            Process.sleep(10)
+            {:cont, nil}
         end
       end)
 

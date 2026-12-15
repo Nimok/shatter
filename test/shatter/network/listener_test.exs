@@ -41,24 +41,40 @@ defmodule Shatter.Network.ListenerTest do
 
     {xid,
      Packet.serialize(%{
-       op: 1, htype: 1, hlen: 6, hops: 0,
-       xid: xid, secs: 0, flags: 0,
-       ciaddr: {0, 0, 0, 0}, yiaddr: {0, 0, 0, 0},
-       siaddr: {0, 0, 0, 0}, giaddr: {0, 0, 0, 0},
+       op: 1,
+       htype: 1,
+       hlen: 6,
+       hops: 0,
+       xid: xid,
+       secs: 0,
+       flags: 0,
+       ciaddr: {0, 0, 0, 0},
+       yiaddr: {0, 0, 0, 0},
+       siaddr: {0, 0, 0, 0},
+       giaddr: {0, 0, 0, 0},
        chaddr: <<0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0>>,
-       sname: "", file: "",
+       sname: "",
+       file: "",
        options: [{53, 1}]
      })}
   end
 
   defp request(xid, offered_ip) do
     Packet.serialize(%{
-      op: 1, htype: 1, hlen: 6, hops: 0,
-      xid: xid, secs: 0, flags: 0,
-      ciaddr: {0, 0, 0, 0}, yiaddr: {0, 0, 0, 0},
-      siaddr: {0, 0, 0, 0}, giaddr: {0, 0, 0, 0},
+      op: 1,
+      htype: 1,
+      hlen: 6,
+      hops: 0,
+      xid: xid,
+      secs: 0,
+      flags: 0,
+      ciaddr: {0, 0, 0, 0},
+      yiaddr: {0, 0, 0, 0},
+      siaddr: {0, 0, 0, 0},
+      giaddr: {0, 0, 0, 0},
       chaddr: <<0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0>>,
-      sname: "", file: "",
+      sname: "",
+      file: "",
       options: [{53, 3}, {50, offered_ip}]
     })
   end

@@ -183,41 +183,71 @@ defmodule Shatter.API.RouterTest do
         "lease_duration_seconds" => "must be at most 4294967295 (DHCP option 51 is 32 bits)"
       })
 
-      assert post_json("/pools", Map.put(@valid, "lease_duration_seconds", 4_294_967_295)).status == 201
+      assert post_json("/pools", Map.put(@valid, "lease_duration_seconds", 4_294_967_295)).status ==
+               201
     end
 
     test "422 for more than 8 DNS servers" do
       nine = for i <- 1..9, do: "1.1.1.#{i}"
-      assert_invalid(Map.put(@valid, "dns_servers", nine), %{"dns_servers" => "must list at most 8 servers"})
+
+      assert_invalid(Map.put(@valid, "dns_servers", nine), %{
+        "dns_servers" => "must list at most 8 servers"
+      })
     end
 
     test "422 for a range that includes the subnet's network or broadcast address" do
-      assert_invalid(Map.merge(@valid, %{"range_start" => "10.0.0.0", "range_end" => "10.0.0.20", "gateway" => "10.0.0.254"}), %{
-        "range_start" => "range must not include the subnet's network address"
-      })
+      assert_invalid(
+        Map.merge(@valid, %{
+          "range_start" => "10.0.0.0",
+          "range_end" => "10.0.0.20",
+          "gateway" => "10.0.0.254"
+        }),
+        %{
+          "range_start" => "range must not include the subnet's network address"
+        }
+      )
 
-      assert_invalid(Map.merge(@valid, %{"range_start" => "10.0.0.200", "range_end" => "10.0.0.255"}), %{
-        "range_end" => "range must not include the subnet's broadcast address"
-      })
+      assert_invalid(
+        Map.merge(@valid, %{"range_start" => "10.0.0.200", "range_end" => "10.0.0.255"}),
+        %{
+          "range_end" => "range must not include the subnet's broadcast address"
+        }
+      )
     end
 
     test "422 for a range that includes the gateway" do
-      assert_invalid(Map.merge(@valid, %{"range_start" => "10.0.0.1", "range_end" => "10.0.0.20"}), %{
-        "gateway" => "must not be inside the range"
-      })
+      assert_invalid(
+        Map.merge(@valid, %{"range_start" => "10.0.0.1", "range_end" => "10.0.0.20"}),
+        %{
+          "gateway" => "must not be inside the range"
+        }
+      )
     end
 
     test "422 for a range larger than 65536 addresses" do
-      body = Map.merge(@valid, %{"subnet_mask" => "255.254.0.0", "range_start" => "10.0.0.2", "range_end" => "10.1.0.2"})
+      body =
+        Map.merge(@valid, %{
+          "subnet_mask" => "255.254.0.0",
+          "range_start" => "10.0.0.2",
+          "range_end" => "10.1.0.2"
+        })
+
       assert_invalid(body, %{"range_end" => "range must hold at most 65536 addresses"})
     end
 
     test "409 for a range that overlaps an existing pool" do
       %{"id" => first} = post_json("/pools", @valid) |> assert_json(201)
-      overlapping = Map.merge(@valid, %{"range_start" => "10.0.0.105", "range_end" => "10.0.0.115"})
+
+      overlapping =
+        Map.merge(@valid, %{"range_start" => "10.0.0.105", "range_end" => "10.0.0.115"})
 
       conn = post_json("/pools", overlapping)
-      assert assert_json(conn, 409) == %{"error" => "pool conflict", "details" => "range overlaps pool #{first}"}
+
+      assert assert_json(conn, 409) == %{
+               "error" => "pool conflict",
+               "details" => "range overlaps pool #{first}"
+             }
+
       assert {:ok, [_]} = Store.list_pools()
     end
 
@@ -225,7 +255,12 @@ defmodule Shatter.API.RouterTest do
       %{"id" => first} = post_json("/pools", Map.put(@valid, "local", true)) |> assert_json(201)
 
       conn = post_json("/pools", Map.put(@other_range, "local", true))
-      assert assert_json(conn, 409) == %{"error" => "pool conflict", "details" => "a local pool already exists: #{first}"}
+
+      assert assert_json(conn, 409) == %{
+               "error" => "pool conflict",
+               "details" => "a local pool already exists: #{first}"
+             }
+
       assert post_json("/pools", @other_range).status == 201
     end
 
@@ -265,7 +300,11 @@ defmodule Shatter.API.RouterTest do
 
     test "413 for an oversized body" do
       conn =
-        conn(:post, "/pools", Jason.encode!(Map.put(@valid, "padding", String.duplicate("x", 70_000))))
+        conn(
+          :post,
+          "/pools",
+          Jason.encode!(Map.put(@valid, "padding", String.duplicate("x", 70_000)))
+        )
         |> put_req_header("content-type", "application/json")
         |> call()
 
@@ -326,7 +365,16 @@ defmodule Shatter.API.RouterTest do
     end
 
     test "deletes a pool seeded with an atom id by its string form" do
-      :ok = Store.insert_pool(%Pool{id: :seeded, range_start: {10, 0, 0, 1}, range_end: {10, 0, 0, 2}, subnet_mask: {255, 255, 255, 0}, gateway: {10, 0, 0, 1}, dns_servers: [{1, 1, 1, 1}], lease_duration_seconds: 60})
+      :ok =
+        Store.insert_pool(%Pool{
+          id: :seeded,
+          range_start: {10, 0, 0, 1},
+          range_end: {10, 0, 0, 2},
+          subnet_mask: {255, 255, 255, 0},
+          gateway: {10, 0, 0, 1},
+          dns_servers: [{1, 1, 1, 1}],
+          lease_duration_seconds: 60
+        })
 
       assert conn(:delete, "/pools/seeded") |> call() |> Map.fetch!(:status) == 204
       assert {:error, :not_found} = Store.get_pool(:seeded)
@@ -349,7 +397,9 @@ defmodule Shatter.API.RouterTest do
       %{"id" => id} = post_json("/pools", @valid) |> assert_json(201)
       assert conn(:delete, "/pools/#{id}") |> call() |> Map.fetch!(:status) == 204
 
-      assert conn(:delete, "/pools/#{id}") |> call() |> assert_json(404) == %{"error" => "pool not found"}
+      assert conn(:delete, "/pools/#{id}") |> call() |> assert_json(404) == %{
+               "error" => "pool not found"
+             }
     end
   end
 
@@ -361,7 +411,8 @@ defmodule Shatter.API.RouterTest do
         %Lease{
           ip: {10, 0, 0, 100},
           mac: <<0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x0F>>,
-          expires_at: DateTime.add(DateTime.utc_now(), 3600, :second) |> DateTime.truncate(:second),
+          expires_at:
+            DateTime.add(DateTime.utc_now(), 3600, :second) |> DateTime.truncate(:second),
           state: :bound,
           granted_by_node: :"shatter@127.0.0.1"
         },
@@ -393,13 +444,22 @@ defmodule Shatter.API.RouterTest do
     test "renders absent optional fields as null" do
       :ok = Store.insert_lease(lease(state: :offered, granted_by_node: nil))
 
-      assert [%{"state" => "offered", "hostname" => nil, "client_id" => nil, "granted_by_node" => nil}] =
+      assert [
+               %{
+                 "state" => "offered",
+                 "hostname" => nil,
+                 "client_id" => nil,
+                 "granted_by_node" => nil
+               }
+             ] =
                conn(:get, "/leases") |> call() |> assert_json(200)
     end
 
     test "expires_at is ISO 8601 UTC" do
       :ok = Store.insert_lease(lease(expires_at: ~U[2099-01-02 03:04:05Z]))
-      assert [%{"expires_at" => "2099-01-02T03:04:05Z"}] = conn(:get, "/leases") |> call() |> assert_json(200)
+
+      assert [%{"expires_at" => "2099-01-02T03:04:05Z"}] =
+               conn(:get, "/leases") |> call() |> assert_json(200)
     end
 
     test "only returns active leases" do
@@ -484,7 +544,14 @@ defmodule Shatter.API.RouterTest do
     end
 
     test "returns 200 with null counts when Mnesia is stopped" do
-      opts = status_with(%{mnesia_status: :stopped, lease_count: nil, pool_count: nil, leases_by_node: nil, pools: nil})
+      opts =
+        status_with(%{
+          mnesia_status: :stopped,
+          lease_count: nil,
+          pool_count: nil,
+          leases_by_node: nil,
+          pools: nil
+        })
 
       assert conn(:get, "/status") |> Router.call(opts) |> assert_json(200) == %{
                "node" => Atom.to_string(node()),
@@ -503,7 +570,7 @@ defmodule Shatter.API.RouterTest do
           mnesia_status: :no_majority,
           lease_count: 4,
           pool_count: 1,
-          leases_by_node: %{"n1@host": 4},
+          leases_by_node: %{n1@host: 4},
           pools: [%{id: "a", size: 10, active: 4, declined: 0, utilization: 0.4}]
         })
 
@@ -512,21 +579,60 @@ defmodule Shatter.API.RouterTest do
                "lease_count" => 4,
                "pool_count" => 1,
                "leases_by_node" => %{"n1@host" => 4},
-               "pools" => [%{"id" => "a", "size" => 10, "active" => 4, "declined" => 0, "utilization" => 0.4}]
+               "pools" => [
+                 %{
+                   "id" => "a",
+                   "size" => 10,
+                   "active" => 4,
+                   "declined" => 0,
+                   "utilization" => 0.4
+                 }
+               ]
              } = conn(:get, "/status") |> Router.call(opts) |> assert_json(200)
     end
 
     test "leases_by_node and pools agree with lease_count, and pools are sorted by id" do
       past = DateTime.add(DateTime.utc_now(), -60, :second)
-      :ok = Store.insert_pool(%{status_pool("b") | range_start: {10, 0, 0, 1}, range_end: {10, 0, 0, 4}})
-      :ok = Store.insert_pool(%{status_pool(:a) | range_start: {10, 0, 1, 1}, range_end: {10, 0, 1, 1}})
-      :ok = Store.insert_pool(%{status_pool("c") | range_start: {10, 0, 2, 1}, range_end: {10, 0, 2, 8}})
 
-      :ok = Store.insert_lease(status_lease({10, 0, 0, 1}, granted_by_node: :"n1@host"))
-      :ok = Store.insert_lease(status_lease({10, 0, 0, 2}, granted_by_node: :"n2@host", state: :offered))
-      :ok = Store.insert_lease(status_lease({10, 0, 0, 3}, granted_by_node: :"n1@host", state: :declined))
-      :ok = Store.insert_lease(status_lease({10, 0, 0, 4}, granted_by_node: :"n2@host", expires_at: past))
-      :ok = Store.insert_lease(status_lease({10, 0, 1, 1}, granted_by_node: :"n2@host"))
+      :ok =
+        Store.insert_pool(%{
+          status_pool("b")
+          | range_start: {10, 0, 0, 1},
+            range_end: {10, 0, 0, 4}
+        })
+
+      :ok =
+        Store.insert_pool(%{
+          status_pool(:a)
+          | range_start: {10, 0, 1, 1},
+            range_end: {10, 0, 1, 1}
+        })
+
+      :ok =
+        Store.insert_pool(%{
+          status_pool("c")
+          | range_start: {10, 0, 2, 1},
+            range_end: {10, 0, 2, 8}
+        })
+
+      :ok = Store.insert_lease(status_lease({10, 0, 0, 1}, granted_by_node: :n1@host))
+
+      :ok =
+        Store.insert_lease(
+          status_lease({10, 0, 0, 2}, granted_by_node: :n2@host, state: :offered)
+        )
+
+      :ok =
+        Store.insert_lease(
+          status_lease({10, 0, 0, 3}, granted_by_node: :n1@host, state: :declined)
+        )
+
+      :ok =
+        Store.insert_lease(
+          status_lease({10, 0, 0, 4}, granted_by_node: :n2@host, expires_at: past)
+        )
+
+      :ok = Store.insert_lease(status_lease({10, 0, 1, 1}, granted_by_node: :n2@host))
 
       body = conn(:get, "/status") |> call() |> assert_json(200)
 
@@ -544,7 +650,8 @@ defmodule Shatter.API.RouterTest do
     test "a lease without granted_by_node is counted under \"unknown\"" do
       :ok = Store.insert_lease(status_lease({10, 0, 0, 1}, granted_by_node: nil))
 
-      assert %{"lease_count" => 1, "leases_by_node" => %{"unknown" => 1}} = conn(:get, "/status") |> call() |> assert_json(200)
+      assert %{"lease_count" => 1, "leases_by_node" => %{"unknown" => 1}} =
+               conn(:get, "/status") |> call() |> assert_json(200)
     end
   end
 

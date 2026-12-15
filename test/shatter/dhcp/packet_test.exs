@@ -8,14 +8,19 @@ defmodule Shatter.DHCP.PacketTest do
     opts_bin = Options.serialize([{53, message_type} | extra_opts])
 
     <<
-      op, 1, 6, 0,
+      op,
+      1,
+      6,
+      0,
       0xDEADBEEF::32,
-      0::16, 0x8000::16,
+      0::16,
+      0x8000::16,
       0::32,
       0::32,
       0::32,
       0::32,
-      0xAABBCCDDEEFF::48, 0::80,
+      0xAABBCCDDEEFF::48,
+      0::80,
       0::512,
       0::1024,
       opts_bin::binary

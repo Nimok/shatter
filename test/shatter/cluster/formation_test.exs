@@ -3,13 +3,14 @@ defmodule Shatter.Cluster.FormationTest do
 
   alias Shatter.Cluster.Formation
 
-  @a :"a@h"
-  @b :"b@h"
-  @c :"c@h"
+  @a :a@h
+  @b :b@h
+  @c :c@h
 
   describe "a node whose schema has the tables" do
     test "loads them, whatever its peers are doing" do
-      for peers <- [[], [{@a, :ready}], [{@a, :fresh}], [{@a, :loading}]], elapsed <- [true, false] do
+      for peers <- [[], [{@a, :ready}], [{@a, :fresh}], [{@a, :loading}]],
+          elapsed <- [true, false] do
         assert Formation.plan(@b, :has_tables, peers, elapsed) == :load_local
       end
     end
@@ -17,8 +18,8 @@ defmodule Shatter.Cluster.FormationTest do
 
   describe "a fresh node" do
     test "joins the peers that have the tables loaded, sorted" do
-      peers = [{@c, :ready}, {@a, :fresh}, {:"d@h", :ready}]
-      assert Formation.plan(@b, :fresh, peers, false) == {:join, [@c, :"d@h"]}
+      peers = [{@c, :ready}, {@a, :fresh}, {:d@h, :ready}]
+      assert Formation.plan(@b, :fresh, peers, false) == {:join, [@c, :d@h]}
     end
 
     test "joins a ready peer even if its own name is the smallest" do
