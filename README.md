@@ -39,7 +39,7 @@ Shatter.Application
 |----------------|-----------------|
 | DISCOVER | OFFER: the client's active lease in the pool, else the requested IP (option 50) if it is in the pool and free, else the first free address. Never a NAK (RFC 2131 forbids one in reply to DISCOVER) |
 | REQUEST, SELECTING (option 54) | Another server's ID: silent. Ours: ACK if the address is still this client's or free, NAK if someone else took it meanwhile |
-| REQUEST, INIT-REBOOT (option 50, no 54) | ACK if the address is this client's lease (active, or lapsed and not reused); NAK if it is outside the client's network or held by another client; silent if we have no record of the client |
+| REQUEST, INIT-REBOOT (option 50, no 54) | ACK if the address is this client's lease (active, or lapsed and not reused), dropping any other offer or lease of the client in the pool (a DISCOVER it sent at the same time, say); NAK if it is outside the client's network or held by another client; silent if we have no record of the client |
 | REQUEST, RENEWING / REBINDING (ciaddr set) | ACK and restart the lease clock if the lease on ciaddr is this client's; NAK if another client holds it; silent if we have no record |
 | RELEASE | The client's lease is marked `expired`; the address is free at once. No reply |
 | DECLINE | The address is held as `declined` (for no one) for one lease duration of its pool, so it is not handed out. No reply |
@@ -99,6 +99,8 @@ A release works the same way: `MIX_ENV=prod mix release`, then start each node w
 3. When several fresh nodes start together, only the one with the smallest node name creates the tables, once the formation window has passed; the others join it.
 
 Both tables are `disc_copies` on every node and have `majority: true`. A node that joins later, or whose node comes back up, triggers the same logic; `Shatter.Cluster.NodeMonitor` logs every join and leave.
+
+**Shared offers.** Every node answers a broadcast DISCOVER, and they all offer the client the same lease record (a per-MAC lock in `Shatter.Allocator` makes them agree). A single node withdraws its offer when the client's REQUEST names another server or its exchange times out; a node of a cluster does not, since the server the client chose may be a peer about to bind that record, and deleting it could hand the address to someone else and NAK the client. An offer that no node binds frees its address when its hold (`offer_hold_seconds`, default 60 s) passes.
 
 **During a partition.** Mnesia lets a transaction take a write lock only if this node reaches a strict majority of the table's replicas. Every allocator call that hands out an address takes one, so on the minority side `Shatter.Allocator` returns `{:error, :no_majority}`, the DHCP exchange is dropped (no OFFER, no ACK: the client retries and reaches a majority node), `[:shatter, :partition, :quorum_lost]` fires, `GET /status` reports `"no_majority"`, API writes return `503`, and the lease reaper logs a warning and retries later. Reads keep working. The majority side carries on as normal.
 

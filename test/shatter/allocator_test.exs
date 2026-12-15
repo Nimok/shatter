@@ -390,14 +390,101 @@ defmodule Shatter.AllocatorTest do
     assert {:ok, %{mac: @other_mac, state: :bound}} = Store.get_lease_by_ip(ip)
   end
 
-  # A transaction that writes `record` and holds it, uncommitted, until `release/1`.
-  defp hold_uncommitted(record) do
+  # ── One MAC on the REQUEST path: bind/renew against a DISCOVER ────────────
+
+  # A client in INIT-REBOOT asks for its old address while a DISCOVER of its
+  # has just been offered another one. The REQUEST's binding replaces the offer.
+  test "an INIT-REBOOT renew after an offer of another address leaves the MAC one record" do
+    lease_at({192, 168, 1, 100}, @mac, :bound, -1)
+
+    assert {:ok, %{ip: {192, 168, 1, 101}, state: :offered}} =
+             Allocator.allocate(@mac, @pool, requested_ip: {192, 168, 1, 101})
+
+    assert {:ok, %{ip: {192, 168, 1, 100}, state: :bound}} =
+             Allocator.renew(@mac, {192, 168, 1, 100}, @pool)
+
+    assert [{:leases, {192, 168, 1, 100}, @mac, _, :bound, _, _, _, _}] = mac_records(@mac)
+  end
+
+  test "binding an address drops the MAC's other active lease in the pool, and only in the pool" do
+    other_pool = %{
+      @pool
+      | id: :other_pool,
+        range_start: {10, 1, 0, 10},
+        range_end: {10, 1, 0, 12},
+        gateway: {10, 1, 0, 1}
+    }
+
+    :ok = Store.insert_pool(other_pool)
+    lease_at({192, 168, 1, 100}, @mac, :bound, -1)
+    lease_at({192, 168, 1, 101}, @mac, :bound, 600)
+    lease_at({10, 1, 0, 10}, @mac, :bound, 600)
+
+    assert {:ok, %{state: :bound}} = Allocator.renew(@mac, {192, 168, 1, 100}, @pool)
+
+    assert [{192, 168, 1, 100}, {10, 1, 0, 10}] =
+             @mac |> mac_records() |> Enum.map(&elem(&1, 1)) |> Enum.sort(:desc)
+  end
+
+  # The same, with the DISCOVER's allocation still in flight when the REQUEST
+  # arrives: the per-MAC lock makes the REQUEST wait for it, then see its offer.
+  test "renew waits for an allocation for the same MAC in flight, then drops its offer" do
+    lease_at({192, 168, 1, 100}, @mac, :bound, -1)
+
+    blocker =
+      hold_uncommitted(
+        {:leases, {192, 168, 1, 101}, @mac, DateTime.add(DateTime.utc_now(), 60, :second),
+         :offered, nil, nil, nil, node()},
+        lock_mac: @mac
+      )
+
+    task = Task.async(fn -> Allocator.renew(@mac, {192, 168, 1, 100}, @pool) end)
+    assert Task.yield(task, 200) == nil, "renew should wait for the per-MAC lock"
+    release(blocker)
+
+    assert {:ok, %{ip: {192, 168, 1, 100}, state: :bound}} = Task.await(task)
+    assert [{:leases, {192, 168, 1, 100}, @mac, _, :bound, _, _, _, _}] = mac_records(@mac)
+  end
+
+  test "concurrent INIT-REBOOT REQUESTs and DISCOVERs for one MAC leave it one record" do
+    setup_big_pool()
+
+    for round <- 1..50 do
+      mac = <<0xC0, 0xDE, round::32>>
+      old_ip = Pool.ip_at(@big_pool, round)
+
+      :ok =
+        Store.insert_lease(%Shatter.Lease{
+          ip: old_ip,
+          mac: mac,
+          state: :bound,
+          expires_at: DateTime.add(DateTime.utc_now(), -1, :second)
+        })
+
+      [offered, renewed] =
+        together([
+          fn -> Allocator.allocate(mac, @big_pool) end,
+          fn -> Allocator.renew(mac, old_ip, @big_pool) end
+        ])
+
+      assert {{:ok, _}, {:ok, %{ip: ^old_ip, state: :bound}}} = {offered, renewed}
+      assert [{:leases, ^old_ip, ^mac, _, :bound, _, _, _, _}] = mac_records(mac)
+    end
+  end
+
+  defp mac_records(mac), do: :mnesia.dirty_index_read(:leases, mac, :mac)
+
+  # A transaction that writes `record` and holds it, uncommitted, until
+  # `release/1`. With `lock_mac:` it first takes the allocator's per-MAC lock,
+  # as `Allocator.allocate/3` does, so it stands for an allocation in flight.
+  defp hold_uncommitted(record, opts \\ []) do
     test_pid = self()
 
     pid =
       spawn_link(fn ->
         {:atomic, :ok} =
           :mnesia.transaction(fn ->
+            lock_mac(opts[:lock_mac])
             :ok = :mnesia.write(record)
             send(test_pid, {:written, self()})
             receive do: (:commit -> :ok)
@@ -409,6 +496,16 @@ defmodule Shatter.AllocatorTest do
     assert_receive {:written, ^pid}
     pid
   end
+
+  # The lock Allocator takes on a MAC (its private lock_mac/1).
+  defp lock_mac(nil), do: :ok
+
+  defp lock_mac(mac),
+    do:
+      :mnesia.lock(
+        {:global, {Allocator, :mac, mac}, :mnesia.table_info(:leases, :where_to_write)},
+        :write
+      )
 
   defp release(pid) do
     send(pid, :commit)
