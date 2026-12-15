@@ -2,8 +2,8 @@ defmodule Shatter.API.StatusIntegrationTest do
   # GET /status over real HTTP, around a DHCP exchange over UDP loopback.
   use ExUnit.Case, async: false
 
-  alias Shatter.Network.{HandlerSupervisor, Listener}
   alias Shatter.{DHCP.Packet, Pool, Store}
+  alias Shatter.Network.{HandlerSupervisor, Listener}
 
   @pool %Pool{
     id: :status_integration_pool,

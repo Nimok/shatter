@@ -15,8 +15,10 @@ defmodule Shatter.API.Router do
 
   require Logger
 
-  alias Shatter.{Lease, Store}
+  alias Plug.Conn
+  alias Plug.Conn.Utils
   alias Shatter.API.{JSON, PoolParams}
+  alias Shatter.{Lease, Store}
 
   # A pool definition is a few hundred bytes; anything far larger is not one.
   @max_body_bytes 64 * 1024
@@ -117,7 +119,7 @@ defmodule Shatter.API.Router do
 
   defp read_json_object(conn) do
     with :ok <- require_json_content_type(conn) do
-      case Plug.Conn.read_body(conn, length: @max_body_bytes) do
+      case Conn.read_body(conn, length: @max_body_bytes) do
         {:ok, body, _conn} -> decode_object(body)
         {:more, _partial, _conn} -> {:error, :too_large}
         {:error, _reason} -> {:error, :malformed_json}
@@ -134,9 +136,9 @@ defmodule Shatter.API.Router do
   end
 
   defp require_json_content_type(conn) do
-    case Plug.Conn.get_req_header(conn, "content-type") do
+    case Conn.get_req_header(conn, "content-type") do
       [content_type | _] ->
-        case Plug.Conn.Utils.media_type(content_type) do
+        case Utils.media_type(content_type) do
           {:ok, "application", "json", _params} -> :ok
           _ -> {:error, :unsupported_media_type}
         end

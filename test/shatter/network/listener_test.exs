@@ -3,8 +3,8 @@ defmodule Shatter.Network.ListenerTest do
 
   import Shatter.Test.Wait, only: [eventually: 1, eventually: 2]
 
-  alias Shatter.Network.{HandlerSupervisor, Listener}
   alias Shatter.{DHCP.Packet, Pool, Store}
+  alias Shatter.Network.{HandlerSupervisor, Listener}
 
   @local_pool %Pool{
     id: :local,

@@ -7,6 +7,7 @@ defmodule Shatter.Store.Schema do
 
   require Logger
 
+  alias Shatter.Cluster.Formation
   alias Shatter.Store.{Mnesia, Records}
 
   import Mnesia, only: [safe: 2]
@@ -47,7 +48,7 @@ defmodule Shatter.Store.Schema do
   end
 
   @doc "See `Shatter.Store.local_state/0`."
-  @spec local_state() :: Shatter.Cluster.Formation.peer_state() | :not_shatter
+  @spec local_state() :: Formation.peer_state() | :not_shatter
   def local_state do
     cond do
       Process.whereis(Shatter.Store) == nil -> :not_shatter
@@ -116,7 +117,7 @@ defmodule Shatter.Store.Schema do
     local = if has_tables?(), do: :has_tables, else: :fresh
     window_elapsed? = System.monotonic_time(:millisecond) >= deadline
 
-    case Shatter.Cluster.Formation.plan(node(), local, peer_states(), window_elapsed?) do
+    case Formation.plan(node(), local, peer_states(), window_elapsed?) do
       :load_local ->
         Logger.info("Mnesia: loading the tables (this node's disc copy, or a peer's)")
         await_tables(config)

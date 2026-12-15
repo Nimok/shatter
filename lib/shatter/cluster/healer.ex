@@ -40,8 +40,8 @@ defmodule Shatter.Cluster.Healer do
 
   require Logger
 
-  alias Shatter.{Store, Telemetry}
   alias Shatter.Cluster.Recovery
+  alias Shatter.{Store, Telemetry}
 
   @lost_key {__MODULE__, :lost_majority_at}
   @default_interval_ms 1_000
