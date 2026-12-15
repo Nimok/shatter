@@ -2,6 +2,7 @@ defmodule Shatter.LeaseReaperTest do
   use ExUnit.Case, async: false
 
   import ExUnit.CaptureLog
+  import Shatter.Test.Wait, only: [eventually: 2]
 
   alias Shatter.{Allocator, Lease, LeaseReaper, Pool, Store}
 
@@ -48,6 +49,7 @@ defmodule Shatter.LeaseReaperTest do
     assert {:ok, []} = LeaseReaper.sweep(reaper)
     assert {:ok, %Lease{ip: ^ip}} = Store.get_lease_by_ip(ip)
 
+    # Deliberate: lets the 1 s TTL run out.
     Process.sleep(1_100)
 
     assert {:ok, [%Lease{ip: ^ip}]} = LeaseReaper.sweep(reaper)
@@ -150,13 +152,5 @@ defmodule Shatter.LeaseReaperTest do
 
     assert pid == Process.whereis(LeaseReaper)
     assert Process.alive?(pid)
-  end
-
-  defp eventually(fun, timeout) do
-    cond do
-      fun.() -> true
-      timeout <= 0 -> false
-      true -> Process.sleep(25) && eventually(fun, timeout - 25)
-    end
   end
 end

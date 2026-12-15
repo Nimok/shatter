@@ -27,7 +27,7 @@ Shatter.Application
 - `Shatter.DHCP.Packet` — pure binary ↔ struct parser/serializer for DHCPv4 packets
 - `Shatter.DHCP.Options` — DHCP option encoding/decoding
 - `Shatter.DHCP.Reply` — builds OFFER/ACK/NAK replies and picks where each is sent (RFC 2131 §4.1)
-- `Shatter.Lease` — lease struct with state machine (`offered → bound → expired`, plus `declined`)
+- `Shatter.Lease` — lease struct, one record per IP. Its `state` is `offered` (chosen for an OFFER, held briefly for the client), `bound` (ACKed, held for the client until `expires_at`), `declined` (reported in use by a client, held for no one for one lease duration) or `expired` (released, holds nothing); `Shatter.Allocator` sets it, and a record past `expires_at` holds nothing whatever its state
 - `Shatter.Pool` — pool struct with IP range enumeration
 - `Shatter.Store` — Mnesia layer; all reads and writes go through here
 - `Shatter.Allocator` — lease decisions, each in one Mnesia transaction: find-or-allocate (honouring a requested IP), bind, renew, release, decline

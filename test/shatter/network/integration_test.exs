@@ -1,6 +1,8 @@
 defmodule Shatter.Network.IntegrationTest do
   use ExUnit.Case, async: false
 
+  import Shatter.Test.Wait, only: [eventually: 1, eventually: 2]
+
   alias Shatter.Network.{HandlerSupervisor, Listener}
   alias Shatter.{DHCP.Packet, Pool, Store}
 
@@ -40,7 +42,7 @@ defmodule Shatter.Network.IntegrationTest do
 
     port = Listener.port(listener_pid)
 
-    {:ok, sup: sup_name, reg: reg_name, port: port}
+    {:ok, sup: sup_name, reg: reg_name, port: port, listener: listener_pid}
   end
 
   # ── Helpers ────────────────────────────────────────────────────────────────
@@ -118,19 +120,6 @@ defmodule Shatter.Network.IntegrationTest do
         flunk("expected no UDP packet, got #{inspect(pkt)}")
     after
       timeout -> :ok
-    end
-  end
-
-  defp eventually(fun, attempts \\ 30) do
-    if fun.() do
-      true
-    else
-      if attempts > 0 do
-        Process.sleep(10)
-        eventually(fun, attempts - 1)
-      else
-        false
-      end
     end
   end
 
@@ -411,7 +400,8 @@ defmodule Shatter.Network.IntegrationTest do
     offer = recv_packet(client)
     {:ok, offered} = Store.get_lease_by_ip(offer.yiaddr)
 
-    # Stay under the 1 s handler timeout configured for tests.
+    # Deliberate: time must pass between OFFER and ACK to tell the lease
+    # clocks apart. Stay under the 1 s handler timeout configured for tests.
     Process.sleep(600)
     send_request(client, @mac_a, xid, offer.yiaddr, port)
     _ack = recv_packet(client)
@@ -451,7 +441,7 @@ defmodule Shatter.Network.IntegrationTest do
     assert {:ok, %{state: :offered}} = Store.get_lease_by_ip(offer.yiaddr)
 
     # The test handler timeout is 1 s.
-    assert eventually(fn -> DynamicSupervisor.count_children(sup).active == 0 end, 200)
+    assert eventually(fn -> DynamicSupervisor.count_children(sup).active == 0 end, 2_000)
     assert {:error, :not_found} = Store.get_lease_by_ip(offer.yiaddr)
 
     :gen_udp.close(client)
@@ -469,7 +459,7 @@ defmodule Shatter.Network.IntegrationTest do
 
     send_discover(client, @mac_a, port)
     _offer2 = recv_packet(client)
-    assert eventually(fn -> DynamicSupervisor.count_children(sup).active == 0 end, 200)
+    assert eventually(fn -> DynamicSupervisor.count_children(sup).active == 0 end, 2_000)
 
     assert {:ok, %{state: :bound, mac: @mac_a}} = Store.get_lease_by_ip(offer.yiaddr)
 
@@ -542,7 +532,10 @@ defmodule Shatter.Network.IntegrationTest do
     :gen_udp.close(client)
   end
 
-  test "a packet with an out-of-range hlen does not crash the listener", %{port: port} do
+  test "a packet with an out-of-range hlen does not crash the listener", %{
+    port: port,
+    listener: listener
+  } do
     client = open_client()
 
     bad =
@@ -565,27 +558,31 @@ defmodule Shatter.Network.IntegrationTest do
       })
 
     :gen_udp.send(client, {127, 0, 0, 1}, port, bad)
-    Process.sleep(50)
 
-    other_client = open_client()
-    xid = send_discover(other_client, @mac_b, port)
-    offer = recv_packet(other_client)
+    # The listener takes datagrams from one socket in order, so the OFFER
+    # shows it has handled the bad packet first. A reply to the bad packet,
+    # if any, comes before it.
+    xid = send_discover(client, @mac_b, port)
+    offer = Stream.repeatedly(fn -> recv_packet(client) end) |> Enum.find(&(&1.xid == xid))
     assert offer.xid == xid
+    assert Process.alive?(listener)
 
     :gen_udp.close(client)
-    :gen_udp.close(other_client)
   end
 
-  test "malformed packet is ignored and listener keeps running", %{port: port} do
+  test "malformed packet is ignored and listener keeps running", %{
+    port: port,
+    listener: listener
+  } do
     client = open_client()
     :gen_udp.send(client, {127, 0, 0, 1}, port, <<0, 1, 2, 3>>)
 
-    Process.sleep(50)
-
+    # Sent after the malformed packet on the same socket, so handled after it.
     xid = send_discover(client, @mac_a, port)
     offer = recv_packet(client)
 
     assert offer.xid == xid
+    assert Process.alive?(listener)
 
     :gen_udp.close(client)
   end
@@ -615,20 +612,9 @@ defmodule Shatter.Network.IntegrationTest do
     xid_b = send_discover(client_b, @mac_b, port)
     offer_b = recv_packet(client_b)
 
-    # Look up handler_a by its chaddr key in the registry — stable and unambiguous.
-    handler_a_pid =
-      Enum.reduce_while(1..30, nil, fn _, _ ->
-        case Registry.lookup(reg, @mac_a) do
-          [{pid, _}] when is_pid(pid) ->
-            {:halt, pid}
-
-          _ ->
-            Process.sleep(10)
-            {:cont, nil}
-        end
-      end)
-
-    assert is_pid(handler_a_pid), "handler_a was not found in registry before kill"
+    # handler_a registers under its chaddr before it sends the OFFER, so the
+    # OFFER means the lookup finds it.
+    assert [{handler_a_pid, _}] = Registry.lookup(reg, @mac_a)
 
     Process.exit(handler_a_pid, :kill)
 
