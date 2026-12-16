@@ -83,7 +83,8 @@
 #   FILL_WINDOW [10] seconds per row of fill's latency table
 #   STEADY_SECONDS [120]   STEADY_RENEW_RATE [FILL_CLIENTS/1800: renewals at
 #   T1 of LEASE_SECONDS=3600 leases]   STEADY_NEW_RATE [10]
-#   OUT [e2e/load-results/<timestamp>] raw perfdhcp output and server logs
+#   OUT [e2e/load-results/<timestamp>] raw perfdhcp output, server logs and
+#   host clock pauses (clock-pauses.txt, see e2e/clock_watch.py)
 #   DOCKER [docker]   KEEP=1 leave the last server running
 #
 # Exit status: 0 when every scenario held (a ramp or ceiling ending at a rate
@@ -149,7 +150,12 @@ e2e_stay_awake
 fail=0
 mkdir -p "$OUT"
 
+# Host clock pauses, for each step's report (e2e/clock_watch.py). Started in
+# a subshell, so the scenarios' bare `wait` for their perfdhcps skips it.
+clock_watch=$(python3 -I "$E2E/clock_watch.py" "$OUT/clock-pauses.txt" </dev/null >/dev/null 2>&1 & echo $!)
+
 cleanup() {
+  kill "$clock_watch" 2>/dev/null
   local relays; relays=$($D ps -aq --filter name=shatter-load-relay- 2>/dev/null)
   # shellcheck disable=SC2086 # one container ID per word
   [ -n "$relays" ] && $D rm -f $relays >/dev/null 2>&1
@@ -291,8 +297,22 @@ run_step() {
     # Server seconds so far, so the report counts only the storm's samples.
     since=$t
   fi
+  step_begin
   perfdhcp "$@" >"$OUT/$name.perfdhcp.txt"
   report_step "$label" "$name" "$OUT/$name.perfdhcp.txt" --since "${since:-0}"
+}
+
+# The server's UDP InDatagrams and RcvbufErrors (cumulative, in its network
+# namespace), or nothing when it is down.
+udp_counters() {
+  $D exec "$SERVER" awk '/^Udp:/ { if (!h) { for (i = 2; i <= NF; i++) n[i] = $i; h = 1 }
+    else for (i = 2; i <= NF; i++) if (n[i] == "InDatagrams" || n[i] == "RcvbufErrors") printf "%s ", $i }' /proc/net/snmp 2>/dev/null
+}
+
+# Marks the start of a step's traffic, for the host and socket lines of its report.
+step_begin() {
+  step_t0=$(date +%s.%N)
+  step_udp=$(udp_counters)
 }
 
 # Reports a step: label, name, perfdhcp output file(s) (comma-separated), then
@@ -306,6 +326,21 @@ report_step() {
   report=$(python3 -I "$E2E/load_report.py" "$label" "$files" "$OUT/$name.server.log" "$state" "$MAX_DROP" "$@")
   echo "$report" | grep -v '^VERDICT'
   verdict=$(echo "$report" | sed -n 's/^VERDICT //p')
+  # Where lost packets went: a host pause (the test environment, issue #68)
+  # or the server's socket buffer overflowing.
+  local pause udp
+  pause=$(awk -v t0="${step_t0:-0}" '$1 >= t0 && $2 > m { m = $2 } END { print m + 0 }' "$OUT/clock-pauses.txt" 2>/dev/null)
+  udp=$(udp_counters)
+  if [ -n "$udp" ] && [ -n "$step_udp" ]; then
+    # shellcheck disable=SC2086 # two counters per word list
+    set -- $udp $step_udp
+    echo "   host: longest clock pause ${pause:-0} ms; server socket: $(($1 - $3)) datagrams received, $(($2 - $4)) dropped with its receive buffer full"
+  else
+    echo "   host: longest clock pause ${pause:-0} ms; server socket: no counters (server down)"
+  fi
+  if [ "$verdict" = degraded ] && [ "${pause:-0}" -ge 250 ]; then
+    echo "   the host stopped for ${pause} ms during this step: perfdhcp's catch-up burst after it overflows the server's socket, so these drops are likely the test environment's (issue #68)"
+  fi
   if grep -qE "terminating|\*\* \(" "$OUT/$name.server.log"; then
     echo "   crash report(s) in the server log, see $OUT/$name.server.log"
     [ "$verdict" = ok ] && verdict=crashed
@@ -346,6 +381,7 @@ run_fill() {
     fail=1; return 1
   fi
   start_relay_server || exit 2
+  step_begin
   for i in $(seq 1 "$RELAYS"); do
     n=$(share "$FILL_CLIENTS" "$i") r=$(share "$FILL_RATE" "$i")
     [ "$n" -gt 0 ] || continue
@@ -419,6 +455,7 @@ for scenario in $SCENARIOS; do
         continue
       fi
       start_relay_server || exit 2
+      step_begin
       files=""
       for i in $(seq 1 "$RELAYS"); do
         r=$(share "$rate" "$i")
@@ -451,6 +488,7 @@ for scenario in $SCENARIOS; do
     # Server seconds so far, so the report counts only steady's samples.
     since=$($D logs "$SERVER" 2>&1 | sed -n 's/^LOADSTAT t=\([0-9]*\).*/\1/p' | tail -1)
     back="" new=""
+    step_begin
     for i in $(seq 1 "$RELAYS"); do
       rr=$(share "$STEADY_RENEW_RATE" "$i") rn=$(share "$STEADY_NEW_RATE" "$i")
       if [ "$rr" -gt 0 ]; then
