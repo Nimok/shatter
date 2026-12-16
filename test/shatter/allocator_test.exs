@@ -1,6 +1,8 @@
 defmodule Shatter.AllocatorTest do
   use ExUnit.Case, async: false
 
+  import Shatter.Test.Wait, only: [eventually: 1]
+
   alias Shatter.{Allocator, Pool, Store}
 
   @pool %Pool{
@@ -263,7 +265,84 @@ defmodule Shatter.AllocatorTest do
     :ok = Allocator.reset_cursor(@big_pool.id)
   end
 
-  test "a held run longer than the probe limit is skipped (table-scan fallback)" do
+  # The fallback past the probe limit used to scan the whole table under a
+  # table read lock, so it waited for every write in flight anywhere in the
+  # table (issue #41). It must not wait for a write to an unrelated address.
+  test "the search past a long held run does not wait for another client's uncommitted write" do
+    setup_big_pool()
+    seed_held(0..99)
+
+    blocker =
+      hold_uncommitted(
+        {:leases, Pool.ip_at(@big_pool, 2_000), @other_mac,
+         DateTime.add(DateTime.utc_now(), 600, :second), :offered, nil, nil, nil, node()}
+      )
+
+    task = Task.async(fn -> Allocator.allocate(@mac, @big_pool) end)
+    expected = Pool.ip_at(@big_pool, 100)
+    assert {:ok, {:ok, %{ip: ^expected}}} = Task.yield(task, 1_000)
+
+    release(blocker)
+  end
+
+  # The search past the probe limit picks candidates from a dirty read. Here
+  # the first free one is being taken by an uncommitted write the dirty read
+  # cannot see. Its locked re-read conflicts with that write, and the search
+  # moves on: the transaction waits for the lock or restarts, and a restart
+  # starts after the candidate, where the cursor now points.
+  test "a candidate taken by an uncommitted write past a long held run is not offered" do
+    setup_big_pool()
+    seed_held(0..99)
+    taken = Pool.ip_at(@big_pool, 100)
+
+    blocker =
+      hold_uncommitted(
+        {:leases, taken, @other_mac, DateTime.add(DateTime.utc_now(), 600, :second), :offered,
+         nil, nil, nil, node()}
+      )
+
+    assert :mnesia.dirty_read(:leases, taken) == []
+    restarts = :mnesia.system_info(:transaction_restarts)
+
+    task = Task.async(fn -> Allocator.allocate(@mac, @big_pool) end)
+
+    # The search has reached the candidate: it waits for the lock or restarted.
+    eventually(fn ->
+      :mnesia.system_info(:lock_queue) != [] or
+        :mnesia.system_info(:transaction_restarts) > restarts
+    end)
+
+    release(blocker)
+
+    expected = Pool.ip_at(@big_pool, 101)
+    assert {:ok, %{ip: ^expected}} = Task.await(task)
+    assert {:ok, %{mac: @other_mac}} = Store.get_lease_by_ip(taken)
+  end
+
+  test "the one free address at the far end of a held block is found; then the pool is full" do
+    setup_big_pool()
+    last = Pool.size(@big_pool) - 1
+    seed_held(0..(last - 1))
+
+    expected = Pool.ip_at(@big_pool, last)
+    assert {:ok, %{ip: ^expected}} = Allocator.allocate(@mac, @big_pool)
+    assert {:error, :pool_exhausted} = Allocator.allocate(@other_mac, @big_pool)
+  end
+
+  test "concurrent allocations behind a long held run each get a distinct address past it" do
+    setup_big_pool()
+    seed_held(0..2_999)
+
+    ips =
+      together(for i <- 1..64, do: fn -> Allocator.allocate(<<0xD1, i::40>>, @big_pool) end)
+      |> Enum.map(fn {:ok, lease} -> lease.ip end)
+
+    assert length(Enum.uniq(ips)) == 64
+    offsets = Enum.map(ips, &(Shatter.IP.to_int(&1) - Shatter.IP.to_int(@big_pool.range_start)))
+    assert Enum.all?(offsets, &(&1 >= 3_000))
+  end
+
+  test "a held run longer than the probe limit is skipped" do
     setup_big_pool()
     seed_held(0..2_999)
 

@@ -20,7 +20,13 @@ defmodule Shatter.Allocator do
   scan of the whole table, and a released address is not handed straight to
   the next client. Each node starts its search at its own offset into the
   range (`start_offset/2`), so the nodes of a cluster answering the same
-  broadcast DISCOVERs don't all contend for the same addresses.
+  broadcast DISCOVERs don't all contend for the same addresses. Past a long
+  run of held addresses, the search goes on with dirty reads, which take no
+  lock, shared out between the allocations walking the run at the same time,
+  and re-reads each free address it finds under its record write lock. No
+  allocation takes a lock on the whole table. The cursor is only a hint: the
+  record locks are what keep two transactions, on any nodes, from offering the
+  same address.
 
   An `:offered` record holds its address only briefly: `offer_hold_seconds`
   (config, default 60 s) or the pool's lease duration if that is shorter.
@@ -84,7 +90,7 @@ defmodule Shatter.Allocator do
 
   import Shatter.Store.Records, only: [lease_record: 1]
 
-  alias Shatter.{Lease, Pool, Store, Telemetry}
+  alias Shatter.{IP, Lease, Pool, Store, Telemetry}
   alias Shatter.Store.Records
 
   @typedoc "Client details recorded on the lease when present (options 12 and 61)."
@@ -406,56 +412,135 @@ defmodule Shatter.Allocator do
 
   # Next-fit search for a free address. Each pool has a per-node cursor (a
   # hint, not state: losing it or racing on it never affects correctness),
-  # starting at start_offset/2 and erased by forget_pool/1. An
-  # allocation reserves the cursor's offset with one atomic add, so concurrent
-  # handlers start at different addresses, then reads candidates one by one from
-  # there, wrapping at the end of the range. Each `read/1` takes a record read
-  # lock and the `write/1` of the chosen address a write lock, so two
-  # transactions (on any node) can never both offer it, exactly as with a
-  # table scan. The cost is one read per held address walked over (usually
-  # none) instead of a scan of the whole `:leases` table under a table lock.
+  # starting at start_offset/2 and erased by forget_pool/1. The cursor counts
+  # up without wrapping; the offset into the range is its value modulo the
+  # pool's size. An allocation reserves the cursor's value with one atomic add,
+  # so concurrent handlers start at different addresses, then reads candidates
+  # one by one from there, wrapping at the end of the range. Each `read/1`
+  # takes a record lock and the `write/1` of the chosen address a write lock,
+  # so two transactions (on any node) can never both offer it. The cost is one
+  # read per held address walked over, usually none.
   #
-  # When `@probe_limit` candidates in a row are held (a nearly full or
-  # fragmented pool) it falls back to one table scan, still starting at the
-  # cursor, so the worst case stays that of the plain scan.
+  # The cursor only moves forward (`advance/2`): past each held address as it
+  # is walked, and past the address taken. So handlers that hit a held run
+  # together walk different parts of it, and later ones start beyond what has
+  # been walked, instead of walking the same run again.
+  #
+  # When `@probe_limit` candidates in a row are held (a long held run, or a
+  # nearly full pool), the search goes on with `walk/5`. A pool no larger than
+  # the limit has then been read whole, under locks: it is full.
   @probe_limit 64
 
   defp next_free_ip(%Pool{} = pool, now) do
     size = Pool.size(pool)
     cursor = cursor(pool)
-    start = rem(:atomics.add_get(cursor, 1, 1) - 1, size)
+    reserved = :atomics.add_get(cursor, 1, 1) - 1
+    limit = min(size, @probe_limit)
 
     offset =
-      probe(pool, size, start, 0, min(size, @probe_limit), now) || scan(pool, size, start, now)
+      case probe(pool, size, cursor, reserved, 0, limit, now) do
+        nil when limit < size -> walk(pool, size, cursor, reserved, now)
+        found -> found
+      end
 
-    if offset do
-      # The next allocation starts after this one. The add above already
-      # points the cursor at start + 1.
-      if offset != start, do: :atomics.put(cursor, 1, offset + 1)
-      Pool.ip_at(pool, offset)
+    if offset, do: Pool.ip_at(pool, offset)
+  end
+
+  defp probe(_pool, _size, _cursor, _reserved, limit, limit, _now), do: nil
+
+  defp probe(pool, size, cursor, reserved, d, limit, now) do
+    advance(cursor, reserved + d + 1)
+    offset = rem(reserved + d, size)
+
+    if free?(read(Pool.ip_at(pool, offset)), now),
+      do: offset,
+      else: probe(pool, size, cursor, reserved, d + 1, limit, now)
+  end
+
+  # The search past a held run, with no table lock. A transactional
+  # `match_object` here used to read-lock the whole `:leases` table: it waited
+  # for every write in flight, and every allocation that hit the same run at
+  # the same moment fell back to it together, each copying the table (#41).
+  #
+  # The walk goes on from the cursor with dirty reads, which take no lock, and
+  # takes each next address with an atomic add on the cursor: handlers walking
+  # together split the run between them, and each address is looked at once.
+  # As in `find_active_lease/3`, the dirty read only names a candidate: it is
+  # read again under its record write lock, and only that read decides whether
+  # it is free. A write not yet committed is invisible to the dirty read, so
+  # its address can be a candidate; the locked read waits for the commit, or
+  # restarts the transaction, and sees it held. The write lock is also where
+  # Mnesia checks the majority, as on the probe's path.
+  #
+  # Once the cursor has gone a whole lap past `reserved`, every address has
+  # been looked at by this handler or another one since this search started,
+  # and the pool is all but full: `last_pass/4` decides.
+  defp walk(pool, size, cursor, reserved, now) do
+    value = :atomics.add_get(cursor, 1, 1) - 1
+    offset = rem(value, size)
+    ip = Pool.ip_at(pool, offset)
+
+    cond do
+      value >= reserved + size -> last_pass(pool, size, rem(reserved, size), now)
+      free?(dirty_read(ip), now) and free?(read(ip, :write), now) -> offset
+      true -> walk(pool, size, cursor, reserved, now)
     end
   end
 
-  defp probe(_pool, _size, _start, limit, limit, _now), do: nil
+  # The exact check of an all-but-full pool. Another handler's walk may have
+  # passed over a free address without taking it (its transaction restarted
+  # or aborted), so one dirty select (no lock) lists the pool's held addresses
+  # and every other one is read under its record write lock, in order from
+  # `start`. The pool is full only when each of those reads finds it held. An
+  # address freed while the search ran may be missed, as if the search had run
+  # just before it was freed.
+  defp last_pass(pool, size, start, now) do
+    held = held_offsets(pool, now)
 
-  defp probe(pool, size, start, i, limit, now) do
-    offset = rem(start + i, size)
-    lease = read(Pool.ip_at(pool, offset))
-
-    if lease && held?(lease, now), do: probe(pool, size, start, i + 1, limit, now), else: offset
+    Stream.concat(start..(size - 1)//1, 0..(start - 1)//1)
+    |> Stream.reject(&MapSet.member?(held, &1))
+    |> Enum.find(&free?(read(Pool.ip_at(pool, &1), :write), now))
   end
 
-  defp scan(pool, size, start, now) do
-    taken =
-      :mnesia.match_object(lease_record(_: :_))
-      |> Enum.map(&Records.to_lease/1)
-      |> Enum.filter(&held?(&1, now))
-      |> MapSet.new(& &1.ip)
+  # The offsets of the pool's addresses whose record holds them, by a dirty
+  # select over the pool's key range. Only the key and expiry of `:offered`,
+  # `:bound` and `:declined` records are copied out.
+  defp held_offsets(%Pool{range_start: first, range_end: last}, now) do
+    spec = [
+      {lease_record(ip: :"$1", state: :"$2", expires_at: :"$3", _: :_),
+       [
+         {:>=, :"$1", {:const, first}},
+         {:"=<", :"$1", {:const, last}},
+         {:orelse, {:orelse, {:==, :"$2", :offered}, {:==, :"$2", :bound}},
+          {:==, :"$2", :declined}}
+       ], [{{:"$1", :"$3"}}]}
+    ]
 
-    Enum.find_value(0..(size - 1)//1, fn i ->
-      offset = rem(start + i, size)
-      if not MapSet.member?(taken, Pool.ip_at(pool, offset)), do: offset
-    end)
+    base = IP.to_int(first)
+
+    for {ip, expires_at} <- :mnesia.dirty_select(:leases, spec),
+        DateTime.compare(expires_at, now) == :gt,
+        into: MapSet.new(),
+        do: IP.to_int(ip) - base
+  end
+
+  # Moves the cursor forward to `target`, never back.
+  defp advance(cursor, target) do
+    current = :atomics.get(cursor, 1)
+
+    if current < target and :atomics.compare_exchange(cursor, 1, current, target) != :ok,
+      do: advance(cursor, target),
+      else: :ok
+  end
+
+  defp free?(nil, _now), do: true
+  defp free?(%Lease{} = lease, now), do: not held?(lease, now)
+
+  defp dirty_read(ip) do
+    case :mnesia.dirty_read(:leases, ip) do
+      [record] -> Records.to_lease(record)
+      [] -> nil
+    end
   end
 
   defp cursor(%Pool{id: id} = pool),
